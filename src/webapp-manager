@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WebApp Manager: lightweight GTK3 manager for isolated Chromium Web Apps on KDE Plasma."""
+"""WebApp Manager: lightweight GTK3 manager for isolated Chromium Web Apps on Linux."""
 
 import configparser
 import os
@@ -27,10 +27,29 @@ FLATPAK_BROWSERS = [
     ("Google Chrome (Flatpak)", "flatpak", "com.google.Chrome"),
     ("Brave (Flatpak)", "flatpak", "com.brave.Browser"),
     ("Chromium (Flatpak)", "flatpak", "org.chromium.Chromium"),
+    ("Microsoft Edge (Flatpak)", "flatpak", "com.microsoft.Edge"),
+    ("Vivaldi (Flatpak)", "flatpak", "com.vivaldi.Vivaldi"),
 ]
 NATIVE_BROWSERS = [
+    ("Google Chrome (System)", "native", "google-chrome-stable"),
     ("Google Chrome (System)", "native", "google-chrome"),
     ("Chromium (System)", "native", "chromium"),
+    ("Chromium (System)", "native", "chromium-browser"),
+    ("Brave (System)", "native", "brave-browser"),
+    ("Brave (System)", "native", "brave"),
+    ("Microsoft Edge (System)", "native", "microsoft-edge-stable"),
+    ("Microsoft Edge (System)", "native", "microsoft-edge"),
+    ("Vivaldi (System)", "native", "vivaldi-stable"),
+    ("Vivaldi (System)", "native", "vivaldi"),
+]
+
+FALLBACK_FONT_PATHS = [
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
 ]
 
 
@@ -63,9 +82,11 @@ def discover_browsers() -> list[tuple[str, str, str]]:
         if target in installed:
             found.append((label, kind, target))
 
+    seen_native_labels: set[str] = set()
     for label, kind, target in NATIVE_BROWSERS:
-        if shutil.which(target):
+        if label not in seen_native_labels and shutil.which(target):
             found.append((label, kind, target))
+            seen_native_labels.add(label)
 
     if not found:
         found.append(("Google Chrome (Flatpak)", "flatpak", "com.google.Chrome"))
@@ -90,6 +111,26 @@ def refresh_desktop_caches() -> None:
                 pass
 
 
+def find_fallback_font() -> str | None:
+    if shutil.which("fc-match"):
+        try:
+            out = subprocess.check_output(
+                ["fc-match", "-f", "%{file}", "sans:bold"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+            if out and os.path.isfile(out):
+                return out
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    for path in FALLBACK_FONT_PATHS:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def generate_fallback_icon(name: str, dest: Path) -> None:
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
     size = 128
@@ -97,9 +138,13 @@ def generate_fallback_icon(name: str, dest: Path) -> None:
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle([(4, 4), (size - 5, size - 5)], radius=24, fill="#2e86de")
     letter = (name.strip()[:1] or "W").upper()
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf", 68)
-    except OSError:
+    font_path = find_fallback_font()
+    if font_path:
+        try:
+            font = ImageFont.truetype(font_path, 68)
+        except OSError:
+            font = ImageFont.load_default()
+    else:
         font = ImageFont.load_default()
     bbox = draw.textbbox((0, 0), letter, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -169,6 +214,7 @@ def parse_webapp_desktop(path: Path) -> dict | None:
         "user_data_dir": user_data_dir,
         "browser_kind": browser_kind,
         "browser_target": browser_target,
+        "use_x11": "--ozone-platform=x11" in tokens,
         "exec": exec_line,
     }
 
@@ -228,6 +274,12 @@ class WebAppDialog(Gtk.Dialog):
             grid.attach(label_widget, 0, row, 1, 1)
             grid.attach(w, 1, row, 1, 1)
 
+        self.chk_x11 = Gtk.CheckButton(
+            label="Use X11/XWayland mode for stable taskbar icons (recommended)"
+        )
+        self.chk_x11.set_active(existing["use_x11"] if existing else bool(os.environ.get("DISPLAY")))
+        grid.attach(self.chk_x11, 0, len(labels), 2, 1)
+
         if existing:
             self.entry_name.set_text(existing["name"])
             self.entry_url.set_text(existing["url"])
@@ -268,7 +320,7 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         self.add(vbox)
 
         header = Gtk.Label(
-            label="Manage isolated Chromium Web Apps with stable KDE Task Manager icons.",
+            label="Manage isolated Chromium Web Apps with stable taskbar/dock icons across Linux desktops.",
             xalign=0,
         )
         vbox.pack_start(header, False, False, 0)
@@ -349,7 +401,15 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
             self.store.append([pix, app["name"], app["url"], app["browser_target"]])
         self.update_buttons()
 
-    def save_webapp(self, name: str, url: str, browser_idx: int, icon_input: str, existing: dict | None = None) -> None:
+    def save_webapp(
+        self,
+        name: str,
+        url: str,
+        browser_idx: int,
+        icon_input: str,
+        existing: dict | None = None,
+        use_x11: bool = True,
+    ) -> None:
         kind, target = self.browsers[browser_idx][1], self.browsers[browser_idx][2]
         slug = existing["slug"] if existing else slugify(name)
         if not existing:
@@ -369,15 +429,16 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
             icon_path = fetch_favicon(url, name, slug)
 
         wm_class = f"webapp-{slug}"
+        ozone_flag = " --ozone-platform=x11" if use_x11 else ""
         if kind == "flatpak":
             exec_cmd = (
                 f"flatpak run {target} --user-data-dir={shlex.quote(str(pdir))} "
-                f"--app={shlex.quote(url)} --ozone-platform=x11 --class={wm_class}"
+                f"--app={shlex.quote(url)}{ozone_flag} --class={wm_class}"
             )
         else:
             exec_cmd = (
                 f"{target} --user-data-dir={shlex.quote(str(pdir))} "
-                f"--app={shlex.quote(url)} --ozone-platform=x11 --class={wm_class}"
+                f"--app={shlex.quote(url)}{ozone_flag} --class={wm_class}"
             )
 
         desktop_path = APPS_DIR / f"{wm_class}.desktop"
@@ -402,7 +463,13 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
             name = dlg.entry_name.get_text().strip()
             url = normalize_url(dlg.entry_url.get_text())
             if name and url:
-                self.save_webapp(name, url, dlg.combo_browser.get_active(), dlg.entry_icon.get_text())
+                self.save_webapp(
+                    name,
+                    url,
+                    dlg.combo_browser.get_active(),
+                    dlg.entry_icon.get_text(),
+                    use_x11=dlg.chk_x11.get_active(),
+                )
         dlg.destroy()
 
     def on_edit(self, _btn: Gtk.Button) -> None:
@@ -414,7 +481,14 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
             name = dlg.entry_name.get_text().strip()
             url = normalize_url(dlg.entry_url.get_text())
             if name and url:
-                self.save_webapp(name, url, dlg.combo_browser.get_active(), dlg.entry_icon.get_text(), existing=item)
+                self.save_webapp(
+                    name,
+                    url,
+                    dlg.combo_browser.get_active(),
+                    dlg.entry_icon.get_text(),
+                    existing=item,
+                    use_x11=dlg.chk_x11.get_active(),
+                )
         dlg.destroy()
 
     def on_launch(self, _btn: Gtk.Button) -> None:
