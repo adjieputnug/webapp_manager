@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WebApp Manager
+Comment=Create and manage isolated Chromium Web Apps
+Exec=webapp-manager
+Icon=applications-internet
+Terminal=false
+Categories=Utility;Network;

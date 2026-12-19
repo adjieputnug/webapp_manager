@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""WebApp Manager: lightweight GTK3 manager for isolated Chromium Web Apps on KDE Plasma."""
+
+import configparser
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GdkPixbuf, GLib, Gtk  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402
+
+HOME = Path.home()
+APPS_DIR = HOME / ".local" / "share" / "applications"
+ICONS_DIR = HOME / ".local" / "share" / "icons"
+NATIVE_WEBAPPS_DIR = HOME / ".local" / "share" / "webapps"
+
+FLATPAK_BROWSERS = [
+    ("Google Chrome (Flatpak)", "flatpak", "com.google.Chrome"),
+    ("Brave (Flatpak)", "flatpak", "com.brave.Browser"),
+    ("Chromium (Flatpak)", "flatpak", "org.chromium.Chromium"),
+]
+NATIVE_BROWSERS = [
+    ("Google Chrome (System)", "native", "google-chrome"),
+    ("Chromium (System)", "native", "chromium"),
+]
+
+
+def slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    return slug or "webapp"
+
+
+def normalize_url(url: str) -> str:
+    u = url.strip()
+    if u and not re.match(r"^https?://", u, re.IGNORECASE):
+        u = "https://" + u
+    return u
+
+
+def discover_browsers() -> list[tuple[str, str, str]]:
+    found: list[tuple[str, str, str]] = []
+    try:
+        out = subprocess.check_output(
+            ["flatpak", "list", "--app", "--columns=application"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        installed = set(out.splitlines())
+    except (OSError, subprocess.SubprocessError):
+        installed = set()
+
+    for label, kind, target in FLATPAK_BROWSERS:
+        if target in installed:
+            found.append((label, kind, target))
+
+    for label, kind, target in NATIVE_BROWSERS:
+        if shutil.which(target):
+            found.append((label, kind, target))
+
+    if not found:
+        found.append(("Google Chrome (Flatpak)", "flatpak", "com.google.Chrome"))
+    return found
+
+
+def profile_dir_for(kind: str, target: str, slug: str) -> Path:
+    if kind == "flatpak":
+        return HOME / ".var" / "app" / target / "data" / "webapps" / slug
+    return NATIVE_WEBAPPS_DIR / slug
+
+
+def refresh_desktop_caches() -> None:
+    for cmd in (
+        ["update-desktop-database", str(APPS_DIR)],
+        ["kbuildsycoca6", "--noincremental"],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+
+def generate_fallback_icon(name: str, dest: Path) -> None:
+    ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    size = 128
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([(4, 4), (size - 5, size - 5)], radius=24, fill="#2e86de")
+    letter = (name.strip()[:1] or "W").upper()
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf", 68)
+    except OSError:
+        font = ImageFont.load_default()
+    bbox = draw.textbbox((0, 0), letter, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((size - tw) / 2 - bbox[0], (size - th) / 2 - bbox[1]), letter, fill="#ffffff", font=font)
+    img.save(dest, "PNG")
+
+
+def fetch_favicon(url: str, name: str, slug: str) -> Path:
+    ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = ICONS_DIR / f"webapp-{slug}.png"
+    host = urllib.parse.urlparse(url).netloc or url
+    favicon_url = f"https://www.google.com/s2/favicons?domain={urllib.parse.quote(host)}&sz=128"
+    try:
+        req = urllib.request.Request(favicon_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = resp.read()
+        if data[:8] == b"\x89PNG\r\n\x1a\n" or len(data) > 100:
+            dest.write_bytes(data)
+            return dest
+    except (OSError, urllib.error.URLError, ValueError):
+        pass
+    generate_fallback_icon(name, dest)
+    return dest
+
+
+def parse_webapp_desktop(path: Path) -> dict | None:
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.optionxform = str
+    try:
+        cp.read(path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return None
+    if not cp.has_section("Desktop Entry"):
+        return None
+    sec = cp["Desktop Entry"]
+    exec_line = sec.get("Exec", "")
+    url = ""
+    user_data_dir = ""
+    browser_target = "com.google.Chrome"
+    browser_kind = "flatpak"
+
+    try:
+        tokens = shlex.split(exec_line)
+    except ValueError:
+        tokens = exec_line.split()
+
+    for i, tok in enumerate(tokens):
+        if tok == "run" and i + 1 < len(tokens) and tokens[0] == "flatpak":
+            browser_target = tokens[i + 1]
+            browser_kind = "flatpak"
+        elif tok.startswith("--app="):
+            url = tok[len("--app="):]
+        elif tok.startswith("--user-data-dir="):
+            user_data_dir = tok[len("--user-data-dir="):]
+
+    if tokens and tokens[0] != "flatpak":
+        browser_kind = "native"
+        browser_target = Path(tokens[0]).name
+
+    slug = path.stem[len("webapp-"):] if path.stem.startswith("webapp-") else path.stem
+    return {
+        "path": path,
+        "slug": slug,
+        "name": sec.get("Name", slug),
+        "url": url,
+        "icon": sec.get("Icon", ""),
+        "user_data_dir": user_data_dir,
+        "browser_kind": browser_kind,
+        "browser_target": browser_target,
+        "exec": exec_line,
+    }
+
+
+def load_webapps() -> list[dict]:
+    if not APPS_DIR.is_dir():
+        return []
+    items = []
+    for p in sorted(APPS_DIR.glob("webapp-*.desktop")):
+        parsed = parse_webapp_desktop(p)
+        if parsed:
+            items.append(parsed)
+    return items
+
+
+class WebAppDialog(Gtk.Dialog):
+    def __init__(self, parent: Gtk.Window, browsers: list[tuple[str, str, str]], existing: dict | None = None) -> None:
+        title = "Edit WebApp" if existing else "Add WebApp"
+        super().__init__(title=title, transient_for=parent, flags=0)
+        self.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        self.set_default_size(480, -1)
+        self.browsers = browsers
+        self.existing = existing
+
+        box = self.get_content_area()
+        box.set_border_width(12)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        box.add(grid)
+
+        self.entry_name = Gtk.Entry()
+        self.entry_name.set_placeholder_text("e.g. Gemini, Notion, WhatsApp")
+        self.entry_name.set_hexpand(True)
+
+        self.entry_url = Gtk.Entry()
+        self.entry_url.set_placeholder_text("https://gemini.google.com")
+        self.entry_url.set_hexpand(True)
+
+        self.combo_browser = Gtk.ComboBoxText()
+        for label, _kind, _target in browsers:
+            self.combo_browser.append_text(label)
+        self.combo_browser.set_active(0)
+
+        self.entry_icon = Gtk.Entry()
+        self.entry_icon.set_placeholder_text("Leave blank to auto-download website icon")
+        self.entry_icon.set_hexpand(True)
+
+        btn_browse = Gtk.Button(label="Browse...")
+        btn_browse.connect("clicked", self.on_browse_icon)
+        icon_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        icon_box.pack_start(self.entry_icon, True, True, 0)
+        icon_box.pack_start(btn_browse, False, False, 0)
+
+        labels = ("App Name:", "URL:", "Browser:", "Custom Icon:")
+        widgets = (self.entry_name, self.entry_url, self.combo_browser, icon_box)
+        for row, (lbl, w) in enumerate(zip(labels, widgets)):
+            label_widget = Gtk.Label(label=lbl, xalign=0)
+            grid.attach(label_widget, 0, row, 1, 1)
+            grid.attach(w, 1, row, 1, 1)
+
+        if existing:
+            self.entry_name.set_text(existing["name"])
+            self.entry_url.set_text(existing["url"])
+            self.entry_icon.set_text(existing["icon"])
+            for idx, (_lbl, kind, target) in enumerate(browsers):
+                if kind == existing["browser_kind"] and target == existing["browser_target"]:
+                    self.combo_browser.set_active(idx)
+                    break
+
+        self.show_all()
+
+    def on_browse_icon(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileChooserDialog(
+            title="Choose Icon",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Images (PNG, SVG, ICO)")
+        for pat in ("*.png", "*.svg", "*.ico", "*.jpg"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.entry_icon.set_text(dlg.get_filename())
+        dlg.destroy()
+
+
+class WebAppManagerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application) -> None:
+        super().__init__(application=app, title="WebApp Manager")
+        self.set_default_size(680, 420)
+        self.browsers = discover_browsers()
+        self.webapps: list[dict] = []
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vbox.set_border_width(12)
+        self.add(vbox)
+
+        header = Gtk.Label(
+            label="Manage isolated Chromium Web Apps with stable KDE Task Manager icons.",
+            xalign=0,
+        )
+        vbox.pack_start(header, False, False, 0)
+
+        self.store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, str, str)
+        self.tree = Gtk.TreeView(model=self.store)
+        self.tree.set_headers_visible(True)
+        self.tree.connect("row-activated", self.on_row_activated)
+
+        col_icon = Gtk.TreeViewColumn("", Gtk.CellRendererPixbuf(), pixbuf=0)
+        col_name = Gtk.TreeViewColumn("Name", Gtk.CellRendererText(), text=1)
+        col_name.set_min_width(150)
+        col_url = Gtk.TreeViewColumn("URL", Gtk.CellRendererText(), text=2)
+        col_url.set_expand(True)
+        col_browser = Gtk.TreeViewColumn("Browser", Gtk.CellRendererText(), text=3)
+
+        for col in (col_icon, col_name, col_url, col_browser):
+            self.tree.append_column(col)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_hexpand(True)
+        scrolled.set_vexpand(True)
+        scrolled.add(self.tree)
+        vbox.pack_start(scrolled, True, True, 0)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.btn_add = Gtk.Button(label="Add WebApp")
+        self.btn_launch = Gtk.Button(label="Launch")
+        self.btn_edit = Gtk.Button(label="Edit")
+        self.btn_delete = Gtk.Button(label="Delete")
+        self.btn_refresh = Gtk.Button(label="Refresh")
+
+        self.btn_add.connect("clicked", self.on_add)
+        self.btn_launch.connect("clicked", self.on_launch)
+        self.btn_edit.connect("clicked", self.on_edit)
+        self.btn_delete.connect("clicked", self.on_delete)
+        self.btn_refresh.connect("clicked", lambda _b: self.reload_list())
+
+        for b in (self.btn_add, self.btn_launch, self.btn_edit, self.btn_delete):
+            btn_box.pack_start(b, False, False, 0)
+        btn_box.pack_end(self.btn_refresh, False, False, 0)
+        vbox.pack_start(btn_box, False, False, 0)
+
+        self.tree.get_selection().connect("changed", lambda _s: self.update_buttons())
+        self.reload_list()
+        self.show_all()
+
+    def get_selected(self) -> dict | None:
+        model, it = self.tree.get_selection().get_selected()
+        if not it:
+            return None
+        idx = model.get_path(it).get_indices()[0]
+        return self.webapps[idx] if 0 <= idx < len(self.webapps) else None
+
+    def update_buttons(self) -> None:
+        has_sel = self.get_selected() is not None
+        self.btn_launch.set_sensitive(has_sel)
+        self.btn_edit.set_sensitive(has_sel)
+        self.btn_delete.set_sensitive(has_sel)
+
+    def load_pixbuf(self, icon_path: str) -> GdkPixbuf.Pixbuf:
+        if icon_path and os.path.exists(icon_path):
+            try:
+                return GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_path, 28, 28, True)
+            except GLib.Error:
+                pass
+        theme = Gtk.IconTheme.get_default()
+        try:
+            return theme.load_icon("applications-internet", 28, 0)
+        except GLib.Error:
+            return GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, 28, 28)
+
+    def reload_list(self) -> None:
+        self.webapps = load_webapps()
+        self.store.clear()
+        for app in self.webapps:
+            pix = self.load_pixbuf(app["icon"])
+            self.store.append([pix, app["name"], app["url"], app["browser_target"]])
+        self.update_buttons()
+
+    def save_webapp(self, name: str, url: str, browser_idx: int, icon_input: str, existing: dict | None = None) -> None:
+        kind, target = self.browsers[browser_idx][1], self.browsers[browser_idx][2]
+        slug = existing["slug"] if existing else slugify(name)
+        if not existing:
+            base = slug
+            counter = 2
+            while (APPS_DIR / f"webapp-{slug}.desktop").exists():
+                slug = f"{base}-{counter}"
+                counter += 1
+
+        pdir = Path(existing["user_data_dir"]) if (existing and existing["user_data_dir"]) else profile_dir_for(kind, target, slug)
+        pdir.mkdir(parents=True, exist_ok=True)
+        APPS_DIR.mkdir(parents=True, exist_ok=True)
+
+        if icon_input.strip() and os.path.exists(icon_input.strip()):
+            icon_path = Path(icon_input.strip())
+        else:
+            icon_path = fetch_favicon(url, name, slug)
+
+        wm_class = f"webapp-{slug}"
+        if kind == "flatpak":
+            exec_cmd = (
+                f"flatpak run {target} --user-data-dir={shlex.quote(str(pdir))} "
+                f"--app={shlex.quote(url)} --ozone-platform=x11 --class={wm_class}"
+            )
+        else:
+            exec_cmd = (
+                f"{target} --user-data-dir={shlex.quote(str(pdir))} "
+                f"--app={shlex.quote(url)} --ozone-platform=x11 --class={wm_class}"
+            )
+
+        desktop_path = APPS_DIR / f"{wm_class}.desktop"
+        desktop_path.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={name}\n"
+            f"Comment={name} Web App (Isolated)\n"
+            f"Exec={exec_cmd}\n"
+            f"Icon={icon_path}\n"
+            f"StartupWMClass={wm_class}\n"
+            "Terminal=false\n"
+            "Categories=Network;WebBrowser;\n",
+            encoding="utf-8",
+        )
+        refresh_desktop_caches()
+        self.reload_list()
+
+    def on_add(self, _btn: Gtk.Button) -> None:
+        dlg = WebAppDialog(self, self.browsers)
+        if dlg.run() == Gtk.ResponseType.OK:
+            name = dlg.entry_name.get_text().strip()
+            url = normalize_url(dlg.entry_url.get_text())
+            if name and url:
+                self.save_webapp(name, url, dlg.combo_browser.get_active(), dlg.entry_icon.get_text())
+        dlg.destroy()
+
+    def on_edit(self, _btn: Gtk.Button) -> None:
+        item = self.get_selected()
+        if not item:
+            return
+        dlg = WebAppDialog(self, self.browsers, existing=item)
+        if dlg.run() == Gtk.ResponseType.OK:
+            name = dlg.entry_name.get_text().strip()
+            url = normalize_url(dlg.entry_url.get_text())
+            if name and url:
+                self.save_webapp(name, url, dlg.combo_browser.get_active(), dlg.entry_icon.get_text(), existing=item)
+        dlg.destroy()
+
+    def on_launch(self, _btn: Gtk.Button) -> None:
+        item = self.get_selected()
+        if not item or not item["exec"]:
+            return
+        try:
+            subprocess.Popen(shlex.split(item["exec"]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def on_row_activated(self, _tree: Gtk.TreeView, _path: Gtk.TreePath, _col: Gtk.TreeViewColumn) -> None:
+        self.on_launch(self.btn_launch)
+
+    def on_delete(self, _btn: Gtk.Button) -> None:
+        item = self.get_selected()
+        if not item:
+            return
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            flags=0,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text=f"Delete WebApp '{item['name']}'?",
+        )
+        chk = Gtk.CheckButton(label="Also delete isolated login/profile data")
+        dlg.get_content_area().add(chk)
+        dlg.show_all()
+        resp = dlg.run()
+        remove_data = chk.get_active()
+        dlg.destroy()
+
+        if resp == Gtk.ResponseType.YES:
+            try:
+                item["path"].unlink()
+            except OSError:
+                pass
+            if remove_data and item["user_data_dir"]:
+                shutil.rmtree(item["user_data_dir"], ignore_errors=True)
+            refresh_desktop_caches()
+            self.reload_list()
+
+
+class WebAppManagerApp(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="dev.local.WebAppManager")
+
+    def do_activate(self) -> None:
+        win = self.get_active_window()
+        if not win:
+            win = WebAppManagerWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    app = WebAppManagerApp()
+    raise SystemExit(app.run(None))
