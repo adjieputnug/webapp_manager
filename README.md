@@ -36,9 +36,17 @@ sudo pacman -S python-gobject gtk3 python-pillow
 
 ## Installation
 
+The installer automatically detects and installs missing dependencies (`python3`, `PyGObject` / `GTK 3`, and `Pillow`) on Debian/Ubuntu, Fedora/Bazzite (`rpm-ostree`), Arch Linux, openSUSE, and Alpine Linux.
+
 ```bash
 chmod +x install.sh src/webapp-manager
 ./install.sh --install
+```
+
+To skip automatic dependency installation, pass `--skip-deps`:
+
+```bash
+./install.sh --install --skip-deps
 ```
 
 Then open **WebApp Manager** from your application menu.
@@ -48,3 +56,15 @@ Then open **WebApp Manager** from your application menu.
 ```bash
 ./install.sh --uninstall
 ```
+
+## License & Attribution
+
+This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.
+
+- **Original implementation:** Written from scratch in Python 3 + GTK 3 (`adjieputnug/webapp_manager`).
+- **Inspiration:** Inspired by the desktop WebApp Manager concept (such as [Linux Mint's WebApp Manager](https://github.com/linuxmint/webapp-manager)).
+- **Libraries & services used:**
+  - [GTK 3](https://www.gtk.org/) / [PyGObject](https://pygobject.gnome.org/) (LGPL)
+  - [Pillow](https://python-pillow.org/) (HPND)
+  - Chromium-based browsers (Google Chrome, Chromium, Brave, Microsoft Edge, Vivaldi)
+  - Google's favicon service (`https://www.google.com/s2/favicons`) for optional automatic website icon fetching
