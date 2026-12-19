@@ -16,7 +16,9 @@ A lightweight GTK 3 desktop application for creating and managing isolated Chrom
 - Python 3 with PyGObject (`Gtk 3.0`, `GdkPixbuf`) and `Pillow`
 - One supported browser: Google Chrome, Chromium, Brave, Microsoft Edge, or Vivaldi (Flatpak or native package)
 
-### Installing dependencies
+### Manual dependency installation (optional)
+
+> Dependencies are installed automatically by `./install.sh --install`. Manual installation is only needed if you use `--skip-deps` or an unsupported package manager.
 
 **Fedora / Bazzite (rpm-ostree / dnf):**
 ```bash
