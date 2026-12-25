@@ -26,9 +26,12 @@ BIN_DIR = HOME / ".local" / "bin"
 APPS_DIR = HOME / ".local" / "share" / "applications"
 ICONS_DIR = HOME / ".local" / "share" / "icons"
 NATIVE_WEBAPPS_DIR = HOME / ".local" / "share" / "webapps"
-LOCKS_FILE = HOME / ".config" / "webapp-manager" / "locks.json"
+CONFIG_DIR = HOME / ".config" / "webapp-manager"
+LOCKS_FILE = CONFIG_DIR / "locks.json"
+CONFIG_FILE = CONFIG_DIR / "config.json"
 LAUNCHER_BIN = BIN_DIR / "webapp-launch"
 PBKDF2_ITERS = 200_000
+DEFAULT_IDLE_TIMEOUT_MINUTES = 5
 
 FLATPAK_BROWSERS = [
     ("Google Chrome (Flatpak)", "flatpak", "com.google.Chrome"),
@@ -70,6 +73,29 @@ def normalize_url(url: str) -> str:
     if u and not re.match(r"^https?://", u, re.IGNORECASE):
         u = "https://" + u
     return u
+
+
+def load_config() -> dict:
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"default_idle_timeout_minutes": DEFAULT_IDLE_TIMEOUT_MINUTES}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
+def get_default_idle_timeout() -> int:
+    try:
+        val = int(load_config().get("default_idle_timeout_minutes", DEFAULT_IDLE_TIMEOUT_MINUTES))
+        return max(0, min(240, val))
+    except (ValueError, TypeError):
+        return DEFAULT_IDLE_TIMEOUT_MINUTES
 
 
 def load_locks() -> dict[str, dict]:
@@ -212,7 +238,7 @@ def fetch_favicon(url: str, name: str, slug: str) -> Path:
     return dest
 
 
-def parse_webapp_desktop(path: Path, locks: dict[str, dict]) -> dict | None:
+def parse_webapp_desktop(path: Path, locks: dict[str, dict], default_idle: int) -> dict | None:
     cp = configparser.ConfigParser(interpolation=None)
     cp.optionxform = str
     try:
@@ -253,7 +279,16 @@ def parse_webapp_desktop(path: Path, locks: dict[str, dict]) -> dict | None:
 
     wm_class = path.stem
     slug = wm_class[len("webapp-"):] if wm_class.startswith("webapp-") else wm_class
-    locked = wrapped_lock or (wm_class in locks)
+    lock_entry = locks.get(wm_class)
+    locked = wrapped_lock or (lock_entry is not None)
+    try:
+        idle_mins = (
+            max(0, int(lock_entry.get("idle_timeout_minutes", default_idle)))
+            if isinstance(lock_entry, dict)
+            else default_idle
+        )
+    except (ValueError, TypeError):
+        idle_mins = default_idle
     return {
         "path": path,
         "wm_class": wm_class,
@@ -267,6 +302,7 @@ def parse_webapp_desktop(path: Path, locks: dict[str, dict]) -> dict | None:
         "use_x11": "--ozone-platform=x11" in tokens,
         "exec": exec_line,
         "locked": locked,
+        "idle_timeout_minutes": idle_mins,
     }
 
 
@@ -274,9 +310,10 @@ def load_webapps() -> list[dict]:
     if not APPS_DIR.is_dir():
         return []
     locks = load_locks()
+    default_idle = get_default_idle_timeout()
     items = []
     for p in sorted(APPS_DIR.glob("webapp-*.desktop")):
-        parsed = parse_webapp_desktop(p, locks)
+        parsed = parse_webapp_desktop(p, locks, default_idle)
         if parsed:
             items.append(parsed)
     return items
@@ -366,6 +403,20 @@ class WebAppDialog(Gtk.Dialog):
         grid.attach(Gtk.Label(label="Confirm:", xalign=0), 0, pwd_row + 1, 1, 1)
         grid.attach(self.entry_confirm, 1, pwd_row + 1, 1, 1)
 
+        adj = Gtk.Adjustment(
+            value=existing.get("idle_timeout_minutes", get_default_idle_timeout()) if existing else get_default_idle_timeout(),
+            lower=0,
+            upper=240,
+            step_increment=1,
+            page_increment=5,
+        )
+        self.spin_idle = Gtk.SpinButton(adjustment=adj, climb_rate=1, digits=0)
+        idle_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        idle_box.pack_start(self.spin_idle, False, False, 0)
+        idle_box.pack_start(Gtk.Label(label="minutes (0 = Off)", xalign=0), False, False, 0)
+        grid.attach(Gtk.Label(label="Idle Auto-Lock:", xalign=0), 0, pwd_row + 2, 1, 1)
+        grid.attach(idle_box, 1, pwd_row + 2, 1, 1)
+
         if existing:
             self.entry_name.set_text(existing["name"])
             self.entry_url.set_text(existing["url"])
@@ -383,6 +434,7 @@ class WebAppDialog(Gtk.Dialog):
         enabled = widget.get_active()
         self.entry_pwd.set_sensitive(enabled)
         self.entry_confirm.set_sensitive(enabled)
+        self.spin_idle.set_sensitive(enabled)
 
     def on_browse_icon(self, _btn: Gtk.Button) -> None:
         dlg = Gtk.FileChooserDialog(
@@ -399,6 +451,36 @@ class WebAppDialog(Gtk.Dialog):
         if dlg.run() == Gtk.ResponseType.OK:
             self.entry_icon.set_text(dlg.get_filename())
         dlg.destroy()
+
+
+class IdleSettingsDialog(Gtk.Dialog):
+    def __init__(self, parent: Gtk.Window, current_default: int) -> None:
+        super().__init__(title="Idle Lockout Settings", transient_for=parent, flags=0)
+        self.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        self.set_default_size(400, -1)
+
+        box = self.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(10)
+
+        desc = Gtk.Label(
+            label="Automatically lock password-protected WebApps after inactivity:",
+            xalign=0,
+        )
+        desc.set_line_wrap(True)
+        box.add(desc)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.pack_start(Gtk.Label(label="Default Idle Timeout:", xalign=0), False, False, 0)
+        adj = Gtk.Adjustment(value=current_default, lower=0, upper=240, step_increment=1, page_increment=5)
+        self.spin_default = Gtk.SpinButton(adjustment=adj, climb_rate=1, digits=0)
+        row.pack_start(self.spin_default, False, False, 0)
+        row.pack_start(Gtk.Label(label="minutes (0 = Off)", xalign=0), False, False, 0)
+        box.add(row)
+
+        self.chk_apply_all = Gtk.CheckButton(label="Apply this timeout to all currently locked WebApps")
+        box.add(self.chk_apply_all)
+        self.show_all()
 
 
 class WebAppManagerWindow(Gtk.ApplicationWindow):
@@ -445,15 +527,17 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         self.btn_launch = Gtk.Button(label="Launch")
         self.btn_edit = Gtk.Button(label="Edit")
         self.btn_delete = Gtk.Button(label="Delete")
+        self.btn_idle_settings = Gtk.Button(label="Idle Lockout...")
         self.btn_refresh = Gtk.Button(label="Refresh")
 
         self.btn_add.connect("clicked", self.on_add)
         self.btn_launch.connect("clicked", self.on_launch)
         self.btn_edit.connect("clicked", self.on_edit)
         self.btn_delete.connect("clicked", self.on_delete)
+        self.btn_idle_settings.connect("clicked", self.on_idle_settings)
         self.btn_refresh.connect("clicked", lambda _b: self.reload_list())
 
-        for b in (self.btn_add, self.btn_launch, self.btn_edit, self.btn_delete):
+        for b in (self.btn_add, self.btn_launch, self.btn_edit, self.btn_delete, self.btn_idle_settings):
             btn_box.pack_start(b, False, False, 0)
         btn_box.pack_end(self.btn_refresh, False, False, 0)
         vbox.pack_start(btn_box, False, False, 0)
@@ -492,9 +576,29 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         self.store.clear()
         for app in self.webapps:
             pix = self.load_pixbuf(app["icon"])
-            lock_lbl = "Locked" if app.get("locked") else "—"
+            if app.get("locked"):
+                mins = app.get("idle_timeout_minutes", 0)
+                lock_lbl = f"Locked ({mins}m)" if mins > 0 else "Locked"
+            else:
+                lock_lbl = "—"
             self.store.append([pix, app["name"], app["url"], app["browser_target"], lock_lbl])
         self.update_buttons()
+
+    def on_idle_settings(self, _btn: Gtk.Button) -> None:
+        dlg = IdleSettingsDialog(self, get_default_idle_timeout())
+        if dlg.run() == Gtk.ResponseType.OK:
+            new_default = dlg.spin_default.get_value_as_int()
+            cfg = load_config()
+            cfg["default_idle_timeout_minutes"] = new_default
+            save_config(cfg)
+            if dlg.chk_apply_all.get_active():
+                locks = load_locks()
+                for entry in locks.values():
+                    if isinstance(entry, dict):
+                        entry["idle_timeout_minutes"] = new_default
+                save_locks(locks)
+            self.reload_list()
+        dlg.destroy()
 
     def show_warning(self, text: str) -> None:
         dlg = Gtk.MessageDialog(
@@ -545,6 +649,7 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
                 use_x11=dlg.chk_x11.get_active(),
                 want_lock=want_lock,
                 new_password=pwd if pwd else None,
+                idle_timeout_minutes=dlg.spin_idle.get_value_as_int(),
             )
             break
         dlg.destroy()
@@ -559,6 +664,7 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         use_x11: bool = True,
         want_lock: bool = False,
         new_password: str | None = None,
+        idle_timeout_minutes: int = DEFAULT_IDLE_TIMEOUT_MINUTES,
     ) -> None:
         kind, target = self.browsers[browser_idx][1], self.browsers[browser_idx][2]
         slug = existing["slug"] if existing else slugify(name)
@@ -594,7 +700,11 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         locks = load_locks()
         if want_lock:
             if new_password is not None:
-                locks[wm_class] = hash_password(new_password)
+                entry = hash_password(new_password)
+            else:
+                entry = locks.get(wm_class, {})
+            entry["idle_timeout_minutes"] = max(0, int(idle_timeout_minutes))
+            locks[wm_class] = entry
             save_locks(locks)
             exec_cmd = f"{shlex.quote(str(LAUNCHER_BIN))} {wm_class} -- {browser_cmd}"
         else:
