@@ -17,7 +17,7 @@ A lightweight GTK 3 desktop application for creating and managing isolated Chrom
 1. Open **WebApp Manager**, click **Add WebApp** (or select an existing WebApp and click **Edit**).
 2. Check **Require Password Lock on launch** and enter/confirm your password.
 3. Save — launching that WebApp from the Start Menu, Task Manager, or WebApp Manager will prompt for the password before opening the browser.
-4. To change or remove the lock, select the WebApp and click **Edit** (leave the password fields blank to keep the current password, or uncheck **Require Password Lock on launch** to remove it).
+4. To change or remove the lock, select the WebApp and click **Edit**, enter your **Current Password**, and either set a new password (leave the new password fields blank to keep the existing password) or uncheck **Require Password Lock on launch** to remove it.
 
 ## Requirements
 
