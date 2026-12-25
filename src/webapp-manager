@@ -3,6 +3,7 @@
 
 import configparser
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -93,6 +94,17 @@ def hash_password(password: str) -> dict:
         "hash": digest.hex(),
         "iterations": PBKDF2_ITERS,
     }
+
+
+def verify_password(password: str, entry: dict) -> bool:
+    try:
+        salt = bytes.fromhex(entry["salt"])
+        expected = bytes.fromhex(entry["hash"])
+        iterations = int(entry.get("iterations", PBKDF2_ITERS))
+    except (KeyError, ValueError, TypeError):
+        return False
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(derived, expected)
 
 
 def discover_browsers() -> list[tuple[str, str, str]]:
@@ -324,6 +336,17 @@ class WebAppDialog(Gtk.Dialog):
         self.chk_lock.connect("toggled", self.on_lock_toggled)
         grid.attach(self.chk_lock, 0, len(labels) + 1, 2, 1)
 
+        self.entry_current_pwd: Gtk.Entry | None = None
+        pwd_row = len(labels) + 2
+        if existing and existing.get("locked"):
+            self.entry_current_pwd = Gtk.Entry()
+            self.entry_current_pwd.set_visibility(False)
+            self.entry_current_pwd.set_hexpand(True)
+            self.entry_current_pwd.set_placeholder_text("Required to change or disable lock")
+            grid.attach(Gtk.Label(label="Current Password:", xalign=0), 0, pwd_row, 1, 1)
+            grid.attach(self.entry_current_pwd, 1, pwd_row, 1, 1)
+            pwd_row += 1
+
         self.entry_pwd = Gtk.Entry()
         self.entry_pwd.set_visibility(False)
         self.entry_pwd.set_hexpand(True)
@@ -338,10 +361,10 @@ class WebAppDialog(Gtk.Dialog):
             self.entry_pwd.set_placeholder_text("Enter password")
             self.entry_confirm.set_placeholder_text("Confirm password")
 
-        grid.attach(Gtk.Label(label="Password:", xalign=0), 0, len(labels) + 2, 1, 1)
-        grid.attach(self.entry_pwd, 1, len(labels) + 2, 1, 1)
-        grid.attach(Gtk.Label(label="Confirm:", xalign=0), 0, len(labels) + 3, 1, 1)
-        grid.attach(self.entry_confirm, 1, len(labels) + 3, 1, 1)
+        grid.attach(Gtk.Label(label="Password:", xalign=0), 0, pwd_row, 1, 1)
+        grid.attach(self.entry_pwd, 1, pwd_row, 1, 1)
+        grid.attach(Gtk.Label(label="Confirm:", xalign=0), 0, pwd_row + 1, 1, 1)
+        grid.attach(self.entry_confirm, 1, pwd_row + 1, 1, 1)
 
         if existing:
             self.entry_name.set_text(existing["name"])
@@ -496,6 +519,14 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
             pwd = dlg.entry_pwd.get_text()
             confirm = dlg.entry_confirm.get_text()
             was_locked = bool(existing and existing.get("locked"))
+
+            if was_locked and ((not want_lock) or bool(pwd)):
+                lock_entry = load_locks().get(existing["wm_class"])
+                if lock_entry is not None:
+                    current_pwd = dlg.entry_current_pwd.get_text() if dlg.entry_current_pwd else ""
+                    if not verify_password(current_pwd, lock_entry):
+                        self.show_warning("Current password is incorrect.")
+                        continue
 
             if want_lock:
                 if pwd != confirm:
