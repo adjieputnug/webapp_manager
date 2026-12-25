@@ -9,7 +9,15 @@ A lightweight GTK 3 desktop application for creating and managing isolated Chrom
 - **Optional X11/XWayland mode:** Toggle `--ozone-platform=x11` per Web App (enabled by default when `$DISPLAY` is present) so `StartupWMClass=webapp-<slug>` taskbar/dock icons stay consistent.
 - **Broad browser detection:** Supports Google Chrome, Chromium, Brave, Microsoft Edge, and Vivaldi (Flatpak or native system packages).
 - **Auto Icon Fetch:** Automatically downloads the site's favicon (with a clean fallback badge using system fonts via `fc-match` or common distro paths when offline) or lets you pick a custom icon.
+- **Per-WebApp Password Lock:** Optionally require a password (`kdialog` / `zenity` / GTK3 prompt) before launching any specific WebApp. Passwords are stored securely as salted PBKDF2-SHA256 hashes in `~/.config/webapp-manager/locks.json` (`0600`).
 - **Simple GUI:** Add, edit, launch, or delete Web Apps directly from one window.
+
+## Password Lock
+
+1. Open **WebApp Manager**, click **Add WebApp** (or select an existing WebApp and click **Edit**).
+2. Check **Require Password Lock on launch** and enter/confirm your password.
+3. Save — launching that WebApp from the Start Menu, Task Manager, or WebApp Manager will prompt for the password before opening the browser.
+4. To change or remove the lock, select the WebApp and click **Edit** (leave the password fields blank to keep the current password, or uncheck **Require Password Lock on launch** to remove it).
 
 ## Requirements
 
@@ -41,7 +49,7 @@ sudo pacman -S python-gobject gtk3 python-pillow
 The installer automatically detects and installs missing dependencies (`python3`, `PyGObject` / `GTK 3`, and `Pillow`) on Debian/Ubuntu, Fedora/Bazzite (`rpm-ostree`), Arch Linux, openSUSE, and Alpine Linux.
 
 ```bash
-chmod +x install.sh src/webapp-manager
+chmod +x install.sh src/webapp-manager src/webapp-launch
 ./install.sh --install
 ```
 

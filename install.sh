@@ -86,6 +86,7 @@ do_install() {
 
   mkdir -p "$BIN_DIR" "$APPS_DIR"
   install -m 755 "${SCRIPT_DIR}/src/webapp-manager" "${BIN_DIR}/webapp-manager"
+  install -m 755 "${SCRIPT_DIR}/src/webapp-launch" "${BIN_DIR}/webapp-launch"
 
   sed "s|^Exec=webapp-manager$|Exec=${BIN_DIR}/webapp-manager|" \
     "${SCRIPT_DIR}/desktop/webapp-manager.desktop" > "${APPS_DIR}/webapp-manager.desktop"
@@ -98,7 +99,7 @@ do_install() {
 }
 
 do_uninstall() {
-  rm -f "${BIN_DIR}/webapp-manager" "${APPS_DIR}/webapp-manager.desktop"
+  rm -f "${BIN_DIR}/webapp-manager" "${BIN_DIR}/webapp-launch" "${APPS_DIR}/webapp-manager.desktop"
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" 2>/dev/null || true
   command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental 2>/dev/null || true
   echo "Uninstalled WebApp Manager."

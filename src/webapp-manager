@@ -2,6 +2,8 @@
 """WebApp Manager: lightweight GTK3 manager for isolated Chromium Web Apps on Linux."""
 
 import configparser
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -19,9 +21,13 @@ from gi.repository import GdkPixbuf, GLib, Gtk  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 HOME = Path.home()
+BIN_DIR = HOME / ".local" / "bin"
 APPS_DIR = HOME / ".local" / "share" / "applications"
 ICONS_DIR = HOME / ".local" / "share" / "icons"
 NATIVE_WEBAPPS_DIR = HOME / ".local" / "share" / "webapps"
+LOCKS_FILE = HOME / ".config" / "webapp-manager" / "locks.json"
+LAUNCHER_BIN = BIN_DIR / "webapp-launch"
+PBKDF2_ITERS = 200_000
 
 FLATPAK_BROWSERS = [
     ("Google Chrome (Flatpak)", "flatpak", "com.google.Chrome"),
@@ -63,6 +69,30 @@ def normalize_url(url: str) -> str:
     if u and not re.match(r"^https?://", u, re.IGNORECASE):
         u = "https://" + u
     return u
+
+
+def load_locks() -> dict[str, dict]:
+    try:
+        data = json.loads(LOCKS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_locks(locks: dict[str, dict]) -> None:
+    LOCKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LOCKS_FILE.write_text(json.dumps(locks, indent=2) + "\n", encoding="utf-8")
+    os.chmod(LOCKS_FILE, 0o600)
+
+
+def hash_password(password: str) -> dict:
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERS)
+    return {
+        "salt": salt.hex(),
+        "hash": digest.hex(),
+        "iterations": PBKDF2_ITERS,
+    }
 
 
 def discover_browsers() -> list[tuple[str, str, str]]:
@@ -170,7 +200,7 @@ def fetch_favicon(url: str, name: str, slug: str) -> Path:
     return dest
 
 
-def parse_webapp_desktop(path: Path) -> dict | None:
+def parse_webapp_desktop(path: Path, locks: dict[str, dict]) -> dict | None:
     cp = configparser.ConfigParser(interpolation=None)
     cp.optionxform = str
     try:
@@ -191,6 +221,11 @@ def parse_webapp_desktop(path: Path) -> dict | None:
     except ValueError:
         tokens = exec_line.split()
 
+    wrapped_lock = False
+    if tokens and Path(tokens[0]).name == "webapp-launch" and "--" in tokens:
+        wrapped_lock = True
+        tokens = tokens[tokens.index("--") + 1:]
+
     for i, tok in enumerate(tokens):
         if tok == "run" and i + 1 < len(tokens) and tokens[0] == "flatpak":
             browser_target = tokens[i + 1]
@@ -204,9 +239,12 @@ def parse_webapp_desktop(path: Path) -> dict | None:
         browser_kind = "native"
         browser_target = Path(tokens[0]).name
 
-    slug = path.stem[len("webapp-"):] if path.stem.startswith("webapp-") else path.stem
+    wm_class = path.stem
+    slug = wm_class[len("webapp-"):] if wm_class.startswith("webapp-") else wm_class
+    locked = wrapped_lock or (wm_class in locks)
     return {
         "path": path,
+        "wm_class": wm_class,
         "slug": slug,
         "name": sec.get("Name", slug),
         "url": url,
@@ -216,15 +254,17 @@ def parse_webapp_desktop(path: Path) -> dict | None:
         "browser_target": browser_target,
         "use_x11": "--ozone-platform=x11" in tokens,
         "exec": exec_line,
+        "locked": locked,
     }
 
 
 def load_webapps() -> list[dict]:
     if not APPS_DIR.is_dir():
         return []
+    locks = load_locks()
     items = []
     for p in sorted(APPS_DIR.glob("webapp-*.desktop")):
-        parsed = parse_webapp_desktop(p)
+        parsed = parse_webapp_desktop(p, locks)
         if parsed:
             items.append(parsed)
     return items
@@ -280,16 +320,46 @@ class WebAppDialog(Gtk.Dialog):
         self.chk_x11.set_active(existing["use_x11"] if existing else bool(os.environ.get("DISPLAY")))
         grid.attach(self.chk_x11, 0, len(labels), 2, 1)
 
+        self.chk_lock = Gtk.CheckButton(label="Require Password Lock on launch")
+        self.chk_lock.connect("toggled", self.on_lock_toggled)
+        grid.attach(self.chk_lock, 0, len(labels) + 1, 2, 1)
+
+        self.entry_pwd = Gtk.Entry()
+        self.entry_pwd.set_visibility(False)
+        self.entry_pwd.set_hexpand(True)
+        self.entry_confirm = Gtk.Entry()
+        self.entry_confirm.set_visibility(False)
+        self.entry_confirm.set_hexpand(True)
+
+        if existing and existing.get("locked"):
+            self.entry_pwd.set_placeholder_text("Leave blank to keep existing password")
+            self.entry_confirm.set_placeholder_text("Leave blank to keep existing password")
+        else:
+            self.entry_pwd.set_placeholder_text("Enter password")
+            self.entry_confirm.set_placeholder_text("Confirm password")
+
+        grid.attach(Gtk.Label(label="Password:", xalign=0), 0, len(labels) + 2, 1, 1)
+        grid.attach(self.entry_pwd, 1, len(labels) + 2, 1, 1)
+        grid.attach(Gtk.Label(label="Confirm:", xalign=0), 0, len(labels) + 3, 1, 1)
+        grid.attach(self.entry_confirm, 1, len(labels) + 3, 1, 1)
+
         if existing:
             self.entry_name.set_text(existing["name"])
             self.entry_url.set_text(existing["url"])
             self.entry_icon.set_text(existing["icon"])
+            self.chk_lock.set_active(bool(existing.get("locked")))
             for idx, (_lbl, kind, target) in enumerate(browsers):
                 if kind == existing["browser_kind"] and target == existing["browser_target"]:
                     self.combo_browser.set_active(idx)
                     break
 
+        self.on_lock_toggled(self.chk_lock)
         self.show_all()
+
+    def on_lock_toggled(self, widget: Gtk.CheckButton) -> None:
+        enabled = widget.get_active()
+        self.entry_pwd.set_sensitive(enabled)
+        self.entry_confirm.set_sensitive(enabled)
 
     def on_browse_icon(self, _btn: Gtk.Button) -> None:
         dlg = Gtk.FileChooserDialog(
@@ -325,7 +395,7 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         )
         vbox.pack_start(header, False, False, 0)
 
-        self.store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, str, str)
+        self.store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, str, str, str)
         self.tree = Gtk.TreeView(model=self.store)
         self.tree.set_headers_visible(True)
         self.tree.connect("row-activated", self.on_row_activated)
@@ -336,8 +406,9 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         col_url = Gtk.TreeViewColumn("URL", Gtk.CellRendererText(), text=2)
         col_url.set_expand(True)
         col_browser = Gtk.TreeViewColumn("Browser", Gtk.CellRendererText(), text=3)
+        col_lock = Gtk.TreeViewColumn("Lock", Gtk.CellRendererText(), text=4)
 
-        for col in (col_icon, col_name, col_url, col_browser):
+        for col in (col_icon, col_name, col_url, col_browser, col_lock):
             self.tree.append_column(col)
 
         scrolled = Gtk.ScrolledWindow()
@@ -398,8 +469,54 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         self.store.clear()
         for app in self.webapps:
             pix = self.load_pixbuf(app["icon"])
-            self.store.append([pix, app["name"], app["url"], app["browser_target"]])
+            lock_lbl = "Locked" if app.get("locked") else "—"
+            self.store.append([pix, app["name"], app["url"], app["browser_target"], lock_lbl])
         self.update_buttons()
+
+    def show_warning(self, text: str) -> None:
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            flags=0,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK,
+            text=text,
+        )
+        dlg.run()
+        dlg.destroy()
+
+    def validate_and_run_dialog(self, dlg: WebAppDialog, existing: dict | None = None) -> None:
+        while dlg.run() == Gtk.ResponseType.OK:
+            name = dlg.entry_name.get_text().strip()
+            url = normalize_url(dlg.entry_url.get_text())
+            if not name or not url:
+                self.show_warning("App Name and URL cannot be empty.")
+                continue
+
+            want_lock = dlg.chk_lock.get_active()
+            pwd = dlg.entry_pwd.get_text()
+            confirm = dlg.entry_confirm.get_text()
+            was_locked = bool(existing and existing.get("locked"))
+
+            if want_lock:
+                if pwd != confirm:
+                    self.show_warning("Passwords do not match.")
+                    continue
+                if not pwd and not was_locked:
+                    self.show_warning("Please enter a password to enable Password Lock.")
+                    continue
+
+            self.save_webapp(
+                name,
+                url,
+                dlg.combo_browser.get_active(),
+                dlg.entry_icon.get_text(),
+                existing=existing,
+                use_x11=dlg.chk_x11.get_active(),
+                want_lock=want_lock,
+                new_password=pwd if pwd else None,
+            )
+            break
+        dlg.destroy()
 
     def save_webapp(
         self,
@@ -409,6 +526,8 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         icon_input: str,
         existing: dict | None = None,
         use_x11: bool = True,
+        want_lock: bool = False,
+        new_password: str | None = None,
     ) -> None:
         kind, target = self.browsers[browser_idx][1], self.browsers[browser_idx][2]
         slug = existing["slug"] if existing else slugify(name)
@@ -431,15 +550,27 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
         wm_class = f"webapp-{slug}"
         ozone_flag = " --ozone-platform=x11" if use_x11 else ""
         if kind == "flatpak":
-            exec_cmd = (
+            browser_cmd = (
                 f"flatpak run {target} --user-data-dir={shlex.quote(str(pdir))} "
                 f"--app={shlex.quote(url)}{ozone_flag} --class={wm_class}"
             )
         else:
-            exec_cmd = (
+            browser_cmd = (
                 f"{target} --user-data-dir={shlex.quote(str(pdir))} "
                 f"--app={shlex.quote(url)}{ozone_flag} --class={wm_class}"
             )
+
+        locks = load_locks()
+        if want_lock:
+            if new_password is not None:
+                locks[wm_class] = hash_password(new_password)
+            save_locks(locks)
+            exec_cmd = f"{shlex.quote(str(LAUNCHER_BIN))} {wm_class} -- {browser_cmd}"
+        else:
+            if wm_class in locks:
+                del locks[wm_class]
+                save_locks(locks)
+            exec_cmd = browser_cmd
 
         desktop_path = APPS_DIR / f"{wm_class}.desktop"
         desktop_path.write_text(
@@ -459,37 +590,14 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
 
     def on_add(self, _btn: Gtk.Button) -> None:
         dlg = WebAppDialog(self, self.browsers)
-        if dlg.run() == Gtk.ResponseType.OK:
-            name = dlg.entry_name.get_text().strip()
-            url = normalize_url(dlg.entry_url.get_text())
-            if name and url:
-                self.save_webapp(
-                    name,
-                    url,
-                    dlg.combo_browser.get_active(),
-                    dlg.entry_icon.get_text(),
-                    use_x11=dlg.chk_x11.get_active(),
-                )
-        dlg.destroy()
+        self.validate_and_run_dialog(dlg)
 
     def on_edit(self, _btn: Gtk.Button) -> None:
         item = self.get_selected()
         if not item:
             return
         dlg = WebAppDialog(self, self.browsers, existing=item)
-        if dlg.run() == Gtk.ResponseType.OK:
-            name = dlg.entry_name.get_text().strip()
-            url = normalize_url(dlg.entry_url.get_text())
-            if name and url:
-                self.save_webapp(
-                    name,
-                    url,
-                    dlg.combo_browser.get_active(),
-                    dlg.entry_icon.get_text(),
-                    existing=item,
-                    use_x11=dlg.chk_x11.get_active(),
-                )
-        dlg.destroy()
+        self.validate_and_run_dialog(dlg, existing=item)
 
     def on_launch(self, _btn: Gtk.Button) -> None:
         item = self.get_selected()
@@ -526,6 +634,10 @@ class WebAppManagerWindow(Gtk.ApplicationWindow):
                 item["path"].unlink()
             except OSError:
                 pass
+            locks = load_locks()
+            if item["wm_class"] in locks:
+                del locks[item["wm_class"]]
+                save_locks(locks)
             if remove_data and item["user_data_dir"]:
                 shutil.rmtree(item["user_data_dir"], ignore_errors=True)
             refresh_desktop_caches()
