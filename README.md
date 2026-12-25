@@ -1,15 +1,16 @@
 # WebApp Manager
 
-A lightweight GTK 3 desktop application for creating and managing isolated Chromium-based Web Apps across Linux desktops (KDE Plasma, GNOME, XFCE, Cinnamon, etc.).
+A lightweight **Rust** (`eframe`/`egui`) desktop application for creating and managing isolated Chromium-based Web Apps across Linux desktops (KDE Plasma, GNOME, XFCE, Cinnamon, etc.) with **zero Python runtime dependencies**.
 
 ## Features
 
 - **Isolated profiles:** Each Web App uses its own `--user-data-dir`, keeping cookies, sessions, and storage separate from your main browser.
+- **Native Rust binaries:** Compiled to standalone `webapp-manager` and `webapp-launch` executables (`eframe`/`egui` over Wayland/X11) — no Python, PyGObject, or GTK development headers required.
 - **Cross-distro & DE support:** Uses freedesktop.org `.desktop` entries (`~/.local/share/applications`), standard icon paths, and optional `kbuildsycoca6` / `update-desktop-database` refresh.
 - **Optional X11/XWayland mode:** Toggle `--ozone-platform=x11` per Web App (enabled by default when `$DISPLAY` is present) so `StartupWMClass=webapp-<slug>` taskbar/dock icons stay consistent.
 - **Broad browser detection:** Supports Google Chrome, Chromium, Brave, Microsoft Edge, and Vivaldi (Flatpak or native system packages).
 - **Auto Icon Fetch:** Automatically downloads the site's favicon (with a clean fallback badge using system fonts via `fc-match` or common distro paths when offline) or lets you pick a custom icon.
-- **Per-WebApp Password Lock & Idle Auto-Lock:** Optionally require a password (`kdialog` / `zenity` / GTK3 prompt) before launching any specific WebApp, and automatically lock it after inactivity (configurable globally via **Idle Lockout...** or per WebApp). Passwords are stored securely as salted PBKDF2-SHA256 hashes in `~/.config/webapp-manager/locks.json` (`0600`), and default idle settings in `~/.config/webapp-manager/config.json`.
+- **Per-WebApp Password Lock & Idle Auto-Lock:** Optionally require a password (`kdialog` / `zenity` / built-in `eframe` prompt) before launching any specific WebApp, and automatically lock it after inactivity (configurable globally via **Idle Lockout...** or per WebApp). Passwords are stored securely as salted PBKDF2-SHA256 hashes in `~/.config/webapp-manager/locks.json` (`0600`), and default idle settings in `~/.config/webapp-manager/config.json`.
 - **Simple GUI:** Add, edit, launch, or delete Web Apps directly from one window.
 
 ## Password Lock & Idle Auto-Lock
@@ -22,39 +23,17 @@ A lightweight GTK 3 desktop application for creating and managing isolated Chrom
 
 ## Requirements
 
-- Python 3 with PyGObject (`Gtk 3.0`, `GdkPixbuf`) and `Pillow`
 - One supported browser: Google Chrome, Chromium, Brave, Microsoft Edge, or Vivaldi (Flatpak or native package)
-
-### Manual dependency installation (optional)
-
-> Dependencies are installed automatically by `./install.sh --install`. Manual installation is only needed if you use `--skip-deps` or an unsupported package manager.
-
-**Fedora / Bazzite (rpm-ostree / dnf):**
-```bash
-sudo dnf install python3-gobject gtk3 python3-pillow
-# (On immutable distros like Bazzite, these are usually preinstalled or can be layered via rpm-ostree)
-```
-
-**Ubuntu / Debian:**
-```bash
-sudo apt install python3-gi gir1.2-gtk-3.0 python3-pil
-```
-
-**Arch Linux:**
-```bash
-sudo pacman -S python-gobject gtk3 python-pillow
-```
+- To build from source: Rust toolchain (`cargo` / `rustc`) — automatically checked/installed by `install.sh` if missing
 
 ## Installation
 
-The installer automatically detects and installs missing dependencies (`python3`, `PyGObject` / `GTK 3`, and `Pillow`) on Debian/Ubuntu, Fedora/Bazzite (`rpm-ostree`), Arch Linux, openSUSE, and Alpine Linux.
-
 ```bash
-chmod +x install.sh src/webapp-manager src/webapp-launch
+chmod +x install.sh
 ./install.sh --install
 ```
 
-To skip automatic dependency installation, pass `--skip-deps`:
+To skip automatic toolchain installation (if `cargo` is already available via `rustup` or Homebrew), pass `--skip-deps`:
 
 ```bash
 ./install.sh --install --skip-deps
@@ -72,10 +51,13 @@ Then open **WebApp Manager** from your application menu.
 
 This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.
 
-- **Original implementation:** Written from scratch in Python 3 + GTK 3 (`adjieputnug/webapp_manager`).
+- **Original implementation:** Rewritten in Rust (`adjieputnug/webapp_manager`).
 - **Inspiration:** Inspired by the desktop WebApp Manager concept (such as [Linux Mint's WebApp Manager](https://github.com/linuxmint/webapp-manager)).
 - **Libraries & services used:**
-  - [GTK 3](https://www.gtk.org/) / [PyGObject](https://pygobject.gnome.org/) (LGPL)
-  - [Pillow](https://python-pillow.org/) (HPND)
+  - [egui / eframe](https://github.com/emilk/egui) (MIT / Apache-2.0)
+  - [serde / serde_json](https://serde.rs/) (MIT / Apache-2.0)
+  - [pbkdf2 / sha2 / hmac / subtle / rand / hex](https://github.com/RustCrypto) (MIT / Apache-2.0)
+  - [image](https://github.com/image-rs/image) & [ab_glyph](https://github.com/alexheretic/ab-glyph) (MIT / Apache-2.0)
+  - [ureq](https://github.com/algesten/ureq) (MIT / Apache-2.0)
   - Chromium-based browsers (Google Chrome, Chromium, Brave, Microsoft Edge, Vivaldi)
   - Google's favicon service (`https://www.google.com/s2/favicons`) for optional automatic website icon fetching

@@ -1,6 +1,4 @@
-__pycache__/
-*.py[cod]
-*.pyo
-.venv/
+/target/
+**/*.rs.bk
 *.log
 .DS_Store

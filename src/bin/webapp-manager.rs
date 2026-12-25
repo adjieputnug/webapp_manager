@@ -1,0 +1,621 @@
+use eframe::egui;
+use std::collections::HashMap;
+use std::path::Path;
+use webapp_manager::config::{
+    get_default_idle_timeout, load_config, load_locks, save_config, save_locks, verify_password,
+    MAX_IDLE_TIMEOUT_MINUTES,
+};
+use webapp_manager::desktop::{
+    delete_webapp, discover_browsers, launch_webapp, load_webapps, normalize_url, save_webapp,
+    BrowserOption, WebApp,
+};
+use webapp_manager::prompts::browse_icon_file;
+
+struct FormState {
+    editing_idx: Option<usize>,
+    name: String,
+    url: String,
+    browser_idx: usize,
+    icon_input: String,
+    use_x11: bool,
+    want_lock: bool,
+    was_locked: bool,
+    current_pwd: String,
+    pwd: String,
+    confirm: String,
+    idle_minutes: u32,
+    error: Option<String>,
+}
+
+struct DeleteState {
+    idx: usize,
+    remove_data: bool,
+}
+
+struct IdleSettingsState {
+    default_minutes: u32,
+    apply_to_all: bool,
+}
+
+struct WebAppManagerApp {
+    browsers: Vec<BrowserOption>,
+    webapps: Vec<WebApp>,
+    selected: Option<usize>,
+    textures: HashMap<String, Option<egui::TextureHandle>>,
+    form: Option<FormState>,
+    delete_dialog: Option<DeleteState>,
+    idle_dialog: Option<IdleSettingsState>,
+    status_error: Option<String>,
+}
+
+impl WebAppManagerApp {
+    fn new() -> Self {
+        let browsers = discover_browsers();
+        let webapps = load_webapps();
+        Self {
+            browsers,
+            webapps,
+            selected: None,
+            textures: HashMap::new(),
+            form: None,
+            delete_dialog: None,
+            idle_dialog: None,
+            status_error: None,
+        }
+    }
+
+    fn reload(&mut self) {
+        self.webapps = load_webapps();
+        if let Some(idx) = self.selected {
+            if idx >= self.webapps.len() {
+                self.selected = None;
+            }
+        }
+        self.textures.clear();
+    }
+
+    fn icon_texture(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.textures.get(path) {
+            return cached.clone();
+        }
+        let loaded = if Path::new(path).is_file() {
+            image::open(path).ok().map(|img| {
+                let resized = img
+                    .resize_exact(28, 28, image::imageops::FilterType::Lanczos3)
+                    .to_rgba8();
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [28, 28],
+                    resized.as_raw(),
+                );
+                ctx.load_texture(format!("icon:{path}"), color_img, egui::TextureOptions::LINEAR)
+            })
+        } else {
+            None
+        };
+        self.textures.insert(path.to_string(), loaded.clone());
+        loaded
+    }
+
+    fn open_add_dialog(&mut self) {
+        let has_display = std::env::var_os("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        self.form = Some(FormState {
+            editing_idx: None,
+            name: String::new(),
+            url: String::new(),
+            browser_idx: 0,
+            icon_input: String::new(),
+            use_x11: has_display,
+            want_lock: false,
+            was_locked: false,
+            current_pwd: String::new(),
+            pwd: String::new(),
+            confirm: String::new(),
+            idle_minutes: get_default_idle_timeout(),
+            error: None,
+        });
+    }
+
+    fn open_edit_dialog(&mut self, idx: usize) {
+        let Some(app) = self.webapps.get(idx) else {
+            return;
+        };
+        let browser_idx = self
+            .browsers
+            .iter()
+            .position(|b| b.kind == app.browser_kind && b.target == app.browser_target)
+            .unwrap_or(0);
+        self.form = Some(FormState {
+            editing_idx: Some(idx),
+            name: app.name.clone(),
+            url: app.url.clone(),
+            browser_idx,
+            icon_input: app.icon.clone(),
+            use_x11: app.use_x11,
+            want_lock: app.locked,
+            was_locked: app.locked,
+            current_pwd: String::new(),
+            pwd: String::new(),
+            confirm: String::new(),
+            idle_minutes: app.idle_timeout_minutes,
+            error: None,
+        });
+    }
+
+    fn render_form_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.form.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let title = if form.editing_idx.is_some() {
+            "Edit WebApp"
+        } else {
+            "Add WebApp"
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(480.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("webapp_form_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("App Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.name)
+                                .hint_text("e.g. Gemini, Notion, WhatsApp")
+                                .desired_width(320.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("URL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.url)
+                                .hint_text("https://gemini.google.com")
+                                .desired_width(320.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Browser:");
+                        let selected_label = self
+                            .browsers
+                            .get(form.browser_idx)
+                            .map(|b| b.label.as_str())
+                            .unwrap_or("Select Browser");
+                        egui::ComboBox::from_id_salt("browser_combo")
+                            .width(320.0)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (i, b) in self.browsers.iter().enumerate() {
+                                    ui.selectable_value(&mut form.browser_idx, i, &b.label);
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Custom Icon:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.icon_input)
+                                    .hint_text("Leave blank to auto-download website icon")
+                                    .desired_width(245.0),
+                            );
+                            if ui.button("Browse...").clicked() {
+                                if let Some(path) = browse_icon_file() {
+                                    form.icon_input = path;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut form.use_x11,
+                    "Use X11/XWayland mode for stable taskbar icons (recommended)",
+                );
+                ui.checkbox(&mut form.want_lock, "Require Password Lock on launch");
+                ui.add_space(4.0);
+
+                egui::Grid::new("webapp_lock_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        if form.was_locked {
+                            ui.label("Current Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.current_pwd)
+                                    .password(true)
+                                    .hint_text("Required to change or disable lock")
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+                        }
+
+                        let pwd_hint = if form.was_locked {
+                            "Leave blank to keep existing password"
+                        } else {
+                            "Enter password"
+                        };
+
+                        ui.add_enabled_ui(form.want_lock, |ui| {
+                            ui.label("Password:");
+                        });
+                        ui.add_enabled(
+                            form.want_lock,
+                            egui::TextEdit::singleline(&mut form.pwd)
+                                .password(true)
+                                .hint_text(pwd_hint)
+                                .desired_width(300.0),
+                        );
+                        ui.end_row();
+
+                        ui.add_enabled_ui(form.want_lock, |ui| {
+                            ui.label("Confirm:");
+                        });
+                        ui.add_enabled(
+                            form.want_lock,
+                            egui::TextEdit::singleline(&mut form.confirm)
+                                .password(true)
+                                .hint_text(pwd_hint)
+                                .desired_width(300.0),
+                        );
+                        ui.end_row();
+
+                        ui.add_enabled_ui(form.want_lock, |ui| {
+                            ui.label("Idle Auto-Lock:");
+                        });
+                        ui.add_enabled_ui(form.want_lock, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut form.idle_minutes)
+                                        .range(0..=MAX_IDLE_TIMEOUT_MINUTES)
+                                        .speed(0.2),
+                                );
+                                ui.label("minutes (0 = Off)");
+                            });
+                        });
+                        ui.end_row();
+                    });
+
+                if let Some(err) = &form.error {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::from_rgb(230, 80, 80), err);
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        let name = form.name.trim().to_string();
+                        let url = normalize_url(&form.url);
+                        if name.is_empty() || url.is_empty() {
+                            form.error = Some("App Name and URL cannot be empty.".to_string());
+                        } else {
+                            let existing = form.editing_idx.and_then(|i| self.webapps.get(i));
+                            let mut ok = true;
+                            if form.was_locked && (!form.want_lock || !form.pwd.is_empty()) {
+                                if let Some(ex) = existing {
+                                    if let Some(lock_entry) = load_locks().get(&ex.wm_class) {
+                                        if !verify_password(&form.current_pwd, lock_entry) {
+                                            form.error =
+                                                Some("Current password is incorrect.".to_string());
+                                            ok = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if ok && form.want_lock {
+                                if form.pwd != form.confirm {
+                                    form.error = Some("Passwords do not match.".to_string());
+                                    ok = false;
+                                } else if form.pwd.is_empty() && !form.was_locked {
+                                    form.error = Some(
+                                        "Please enter a password to enable Password Lock."
+                                            .to_string(),
+                                    );
+                                    ok = false;
+                                }
+                            }
+                            if ok {
+                                let browser = &self.browsers[form.browser_idx];
+                                let new_pwd = if form.pwd.is_empty() {
+                                    None
+                                } else {
+                                    Some(form.pwd.as_str())
+                                };
+                                match save_webapp(
+                                    &name,
+                                    &url,
+                                    browser,
+                                    &form.icon_input,
+                                    existing,
+                                    form.use_x11,
+                                    form.want_lock,
+                                    new_pwd,
+                                    form.idle_minutes,
+                                ) {
+                                    Ok(()) => {
+                                        self.reload();
+                                        keep_open = false;
+                                    }
+                                    Err(e) => {
+                                        form.error = Some(format!("Failed to save: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.form = Some(form);
+        }
+    }
+
+    fn render_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut del) = self.delete_dialog.take() else {
+            return;
+        };
+        let Some(item) = self.webapps.get(del.idx).cloned() else {
+            return;
+        };
+        let mut keep_open = true;
+
+        egui::Window::new("Delete WebApp")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!("Delete WebApp '{}'?", item.name));
+                ui.add_space(6.0);
+                ui.checkbox(&mut del.remove_data, "Also delete isolated login/profile data");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes, Delete").clicked() {
+                        delete_webapp(&item, del.remove_data);
+                        self.selected = None;
+                        self.reload();
+                        keep_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.delete_dialog = Some(del);
+        }
+    }
+
+    fn render_idle_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.idle_dialog.take() else {
+            return;
+        };
+        let mut keep_open = true;
+
+        egui::Window::new("Idle Lockout Settings")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(380.0)
+            .show(ctx, |ui| {
+                ui.label("Automatically lock password-protected WebApps after inactivity:");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Default Idle Timeout:");
+                    ui.add(
+                        egui::DragValue::new(&mut dlg.default_minutes)
+                            .range(0..=MAX_IDLE_TIMEOUT_MINUTES)
+                            .speed(0.2),
+                    );
+                    ui.label("minutes (0 = Off)");
+                });
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut dlg.apply_to_all,
+                    "Apply this timeout to all currently locked WebApps",
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        let mut cfg = load_config();
+                        cfg.default_idle_timeout_minutes = dlg.default_minutes;
+                        if let Err(e) = save_config(&cfg) {
+                            self.status_error = Some(format!("Failed to save config: {e}"));
+                        } else if dlg.apply_to_all {
+                            let mut locks = load_locks();
+                            for entry in locks.values_mut() {
+                                entry.idle_timeout_minutes = Some(dlg.default_minutes);
+                            }
+                            if let Err(e) = save_locks(&locks) {
+                                self.status_error = Some(format!("Failed to update locks: {e}"));
+                            }
+                        }
+                        self.reload();
+                        keep_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.idle_dialog = Some(dlg);
+        }
+    }
+}
+
+impl eframe::App for WebAppManagerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let modal_open =
+            self.form.is_some() || self.delete_dialog.is_some() || self.idle_dialog.is_some();
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| {
+                ui.label(
+                    "Manage isolated Chromium Web Apps with stable taskbar/dock icons across Linux desktops.",
+                );
+                ui.add_space(8.0);
+
+                let table_height = (ui.available_height() - 44.0).max(160.0);
+                let mut double_clicked_idx: Option<usize> = None;
+
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(table_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("webapps_table")
+                                .striped(true)
+                                .num_columns(5)
+                                .spacing([14.0, 6.0])
+                                .min_col_width(28.0)
+                                .show(ui, |ui| {
+                                    ui.strong("");
+                                    ui.strong("Name");
+                                    ui.strong("URL");
+                                    ui.strong("Browser");
+                                    ui.strong("Lock");
+                                    ui.end_row();
+
+                                    let snapshot: Vec<(usize, String, String, String, String, bool, u32)> = self
+                                        .webapps
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, a)| {
+                                            (
+                                                i,
+                                                a.icon.clone(),
+                                                a.name.clone(),
+                                                a.url.clone(),
+                                                a.browser_target.clone(),
+                                                a.locked,
+                                                a.idle_timeout_minutes,
+                                            )
+                                        })
+                                        .collect();
+
+                                    for (idx, icon_path, name, url, browser, locked, mins) in snapshot {
+                                        if let Some(tex) = self.icon_texture(ctx, &icon_path) {
+                                            ui.image((tex.id(), egui::vec2(24.0, 24.0)));
+                                        } else {
+                                            ui.label("🌐");
+                                        }
+
+                                        let is_sel = self.selected == Some(idx);
+                                        let resp = ui.selectable_label(is_sel, &name);
+                                        if resp.clicked() {
+                                            self.selected = Some(idx);
+                                        }
+                                        if resp.double_clicked() {
+                                            double_clicked_idx = Some(idx);
+                                        }
+
+                                        if ui.selectable_label(is_sel, &url).clicked() {
+                                            self.selected = Some(idx);
+                                        }
+                                        ui.label(&browser);
+                                        let lock_lbl = if locked {
+                                            if mins > 0 {
+                                                format!("Locked ({mins}m)")
+                                            } else {
+                                                "Locked".to_string()
+                                            }
+                                        } else {
+                                            "—".to_string()
+                                        };
+                                        ui.label(lock_lbl);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+
+                if let Some(idx) = double_clicked_idx {
+                    if let Some(app) = self.webapps.get(idx) {
+                        launch_webapp(app);
+                    }
+                }
+
+                if let Some(err) = &self.status_error {
+                    ui.colored_label(egui::Color32::from_rgb(230, 80, 80), err);
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add WebApp").clicked() {
+                        self.open_add_dialog();
+                    }
+
+                    let has_sel = self.selected.is_some_and(|i| i < self.webapps.len());
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Launch"))
+                        .clicked()
+                    {
+                        if let Some(app) = self.selected.and_then(|i| self.webapps.get(i)) {
+                            launch_webapp(app);
+                        }
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Edit"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.selected {
+                            self.open_edit_dialog(idx);
+                        }
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Delete"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.selected {
+                            self.delete_dialog = Some(DeleteState {
+                                idx,
+                                remove_data: false,
+                            });
+                        }
+                    }
+                    if ui.button("Idle Lockout...").clicked() {
+                        self.idle_dialog = Some(IdleSettingsState {
+                            default_minutes: get_default_idle_timeout(),
+                            apply_to_all: false,
+                        });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Refresh").clicked() {
+                            self.reload();
+                        }
+                    });
+                });
+            });
+        });
+
+        self.render_form_dialog(ctx);
+        self.render_delete_dialog(ctx);
+        self.render_idle_dialog(ctx);
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 460.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "WebApp Manager",
+        options,
+        Box::new(|_cc| Ok(Box::new(WebAppManagerApp::new()))),
+    )
+}
