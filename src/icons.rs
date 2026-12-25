@@ -179,7 +179,38 @@ fn extract_host(url: &str) -> String {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(trimmed)
+        .split(':')
+        .next()
+        .unwrap_or(trimmed)
         .to_string()
+}
+
+fn root_domain(host: &str) -> Option<String> {
+    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 3 {
+        let root = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if root != host {
+            return Some(root);
+        }
+    }
+    None
+}
+
+fn favicon_candidate_urls(host: &str) -> Vec<String> {
+    let mut urls = vec![
+        format!(
+            "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://{host}&size=128"
+        ),
+    ];
+    if let Some(root) = root_domain(host) {
+        urls.push(format!(
+            "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://{root}&size=128"
+        ));
+    }
+    urls.push(format!("https://www.google.com/s2/favicons?domain={host}&sz=128"));
+    urls.push(format!("https://icons.duckduckgo.com/ip3/{host}.ico"));
+    urls.push(format!("https://{host}/favicon.ico"));
+    urls
 }
 
 pub fn fetch_favicon(url: &str, name: &str, slug: &str) -> PathBuf {
@@ -187,23 +218,30 @@ pub fn fetch_favicon(url: &str, name: &str, slug: &str) -> PathBuf {
     let _ = fs::create_dir_all(&dir);
     let dest = dir.join(format!("webapp-{slug}.png"));
     let host = extract_host(url);
-    let favicon_url = format!("https://www.google.com/s2/favicons?domain={host}&sz=128");
 
-    if let Ok(resp) = ureq::get(&favicon_url)
-        .timeout(Duration::from_secs(8))
-        .set("User-Agent", "Mozilla/5.0")
-        .call()
-    {
+    for favicon_url in favicon_candidate_urls(&host) {
+        let Ok(resp) = ureq::get(&favicon_url)
+            .timeout(Duration::from_secs(8))
+            .set("User-Agent", "Mozilla/5.0")
+            .call()
+        else {
+            continue;
+        };
         let mut data = Vec::new();
-        if resp.into_reader().take(2 * 1024 * 1024).read_to_end(&mut data).is_ok()
-            && data.len() > 100
+        if resp
+            .into_reader()
+            .take(2 * 1024 * 1024)
+            .read_to_end(&mut data)
+            .is_err()
+            || data.len() <= 100
         {
-            if let Ok(img) = image::load_from_memory(&data) {
-                if img.save_with_format(&dest, ImageFormat::Png).is_ok() {
-                    return dest;
-                }
-            }
-            if data.starts_with(b"\x89PNG\r\n\x1a\n") && fs::write(&dest, &data).is_ok() {
+            continue;
+        }
+        if let Ok(img) = image::load_from_memory(&data) {
+            if img.width() >= 16
+                && img.height() >= 16
+                && img.save_with_format(&dest, ImageFormat::Png).is_ok()
+            {
                 return dest;
             }
         }
@@ -211,4 +249,26 @@ pub fn fetch_favicon(url: &str, name: &str, slug: &str) -> PathBuf {
 
     let _ = generate_fallback_icon(name, &dest);
     dest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_and_root_domain_parsing() {
+        assert_eq!(extract_host("https://web.whatsapp.com/"), "web.whatsapp.com");
+        assert_eq!(extract_host("http://localhost:8080/app"), "localhost");
+        assert_eq!(root_domain("web.whatsapp.com").as_deref(), Some("whatsapp.com"));
+        assert_eq!(root_domain("whatsapp.com"), None);
+    }
+
+    #[test]
+    fn favicon_candidates_prioritize_https_gstatic() {
+        let urls = favicon_candidate_urls("web.whatsapp.com");
+        assert!(urls[0].starts_with("https://t2.gstatic.com/faviconV2?"));
+        assert!(urls[0].contains("url=https://web.whatsapp.com"));
+        assert!(urls[1].contains("url=https://whatsapp.com"));
+        assert_eq!(urls.len(), 5);
+    }
 }
