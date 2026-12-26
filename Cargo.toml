@@ -1,6 +1,6 @@
 [package]
 name = "webapp-manager"
-version = "2.3.0"
+version = "2.3.1"
 edition = "2021"
 license = "MIT"
 description = "Lightweight Rust desktop manager for isolated Chromium Web Apps on Linux"

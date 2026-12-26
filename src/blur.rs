@@ -1,6 +1,5 @@
 use rand::RngCore;
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,81 +8,88 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const PRIVACY_BLUR_JS: &str = r#"(function(){
-  if (window.__webappPrivacyBlurInstalled) return;
-  window.__webappPrivacyBlurInstalled = true;
   var STYLE_ID = 'webapp-privacy-blur-style';
+  var root = document.documentElement;
+  if (!root) return 'no-root';
+  if (!root.hasAttribute('data-webapp-blur')) {
+    root.setAttribute('data-webapp-blur', 'on');
+  }
+  if (window.__webappPrivacyBlurInstalled && document.getElementById(STYLE_ID)) {
+    return 'already-active';
+  }
   var isWhatsApp = /(^|\.)whatsapp\.com$/i.test(location.hostname);
   var css = isWhatsApp ? [
-    'html.webapp-blur-on #pane-side [role="listitem"],',
-    'html.webapp-blur-on #pane-side [role="row"] { filter: blur(6px); transition: filter 0.15s ease; }',
-    'html.webapp-blur-on #pane-side [role="listitem"]:hover,',
-    'html.webapp-blur-on #pane-side [role="row"]:hover { filter: none; }',
-    'html.webapp-blur-on #main [data-testid="msg-container"],',
-    'html.webapp-blur-on #main .message-in,',
-    'html.webapp-blur-on #main .message-out,',
-    'html.webapp-blur-on #main [role="row"] { filter: blur(7px); transition: filter 0.15s ease; }',
-    'html.webapp-blur-on #main [data-testid="msg-container"]:hover,',
-    'html.webapp-blur-on #main .message-in:hover,',
-    'html.webapp-blur-on #main .message-out:hover,',
-    'html.webapp-blur-on #main [role="row"]:hover { filter: none; }',
-    'html.webapp-blur-on #main header { filter: blur(6px); transition: filter 0.15s ease; }',
-    'html.webapp-blur-on #main header:hover { filter: none; }',
-    'html.webapp-blur-on #main footer [contenteditable="true"] { filter: blur(5px); transition: filter 0.15s ease; }',
-    'html.webapp-blur-on #main footer [contenteditable="true"]:hover,',
-    'html.webapp-blur-on #main footer [contenteditable="true"]:focus { filter: none; }'
+    'html[data-webapp-blur="on"] #pane-side [role="listitem"],',
+    'html[data-webapp-blur="on"] #pane-side [role="row"],',
+    'html[data-webapp-blur="on"] #app [role="grid"] [role="listitem"],',
+    'html[data-webapp-blur="on"] #app [role="grid"] [role="row"] { filter: blur(6px); transition: filter 0.15s ease; }',
+    'html[data-webapp-blur="on"] #pane-side [role="listitem"]:hover,',
+    'html[data-webapp-blur="on"] #pane-side [role="row"]:hover,',
+    'html[data-webapp-blur="on"] #app [role="grid"] [role="listitem"]:hover,',
+    'html[data-webapp-blur="on"] #app [role="grid"] [role="row"]:hover { filter: none !important; }',
+    'html[data-webapp-blur="on"] #main [data-testid="msg-container"],',
+    'html[data-webapp-blur="on"] #main .message-in,',
+    'html[data-webapp-blur="on"] #main .message-out,',
+    'html[data-webapp-blur="on"] #main [role="row"] { filter: blur(7px); transition: filter 0.15s ease; }',
+    'html[data-webapp-blur="on"] #main [data-testid="msg-container"]:hover,',
+    'html[data-webapp-blur="on"] #main .message-in:hover,',
+    'html[data-webapp-blur="on"] #main .message-out:hover,',
+    'html[data-webapp-blur="on"] #main [role="row"]:hover { filter: none !important; }',
+    'html[data-webapp-blur="on"] #main header { filter: blur(6px); transition: filter 0.15s ease; }',
+    'html[data-webapp-blur="on"] #main header:hover { filter: none !important; }',
+    'html[data-webapp-blur="on"] #main footer [contenteditable="true"] { filter: blur(5px); transition: filter 0.15s ease; }',
+    'html[data-webapp-blur="on"] #main footer [contenteditable="true"]:hover,',
+    'html[data-webapp-blur="on"] #main footer [contenteditable="true"]:focus { filter: none !important; }'
   ].join('\n') : [
-    'html.webapp-blur-on p, html.webapp-blur-on li, html.webapp-blur-on td,',
-    'html.webapp-blur-on article, html.webapp-blur-on [role="listitem"],',
-    'html.webapp-blur-on [role="row"] { filter: blur(6px); transition: filter 0.15s ease; }',
-    'html.webapp-blur-on p:hover, html.webapp-blur-on li:hover, html.webapp-blur-on td:hover,',
-    'html.webapp-blur-on article:hover, html.webapp-blur-on [role="listitem"]:hover,',
-    'html.webapp-blur-on [role="row"]:hover { filter: none; }'
+    'html[data-webapp-blur="on"] p, html[data-webapp-blur="on"] li, html[data-webapp-blur="on"] td,',
+    'html[data-webapp-blur="on"] article, html[data-webapp-blur="on"] [role="listitem"],',
+    'html[data-webapp-blur="on"] [role="row"] { filter: blur(6px); transition: filter 0.15s ease; }',
+    'html[data-webapp-blur="on"] p:hover, html[data-webapp-blur="on"] li:hover, html[data-webapp-blur="on"] td:hover,',
+    'html[data-webapp-blur="on"] article:hover, html[data-webapp-blur="on"] [role="listitem"]:hover,',
+    'html[data-webapp-blur="on"] [role="row"]:hover { filter: none !important; }'
   ].join('\n');
 
   function ensureStyle() {
-    var root = document.documentElement;
-    if (!root) return;
-    if (!root.classList.contains('webapp-blur-off')) {
-      root.classList.add('webapp-blur-on');
+    var r = document.documentElement;
+    if (!r) return;
+    if (!r.hasAttribute('data-webapp-blur')) {
+      r.setAttribute('data-webapp-blur', 'on');
     }
     if (!document.getElementById(STYLE_ID)) {
       var st = document.createElement('style');
       st.id = STYLE_ID;
       st.textContent = css;
-      (document.head || root).appendChild(st);
+      (document.head || r).appendChild(st);
     }
   }
 
   ensureStyle();
-  document.addEventListener('DOMContentLoaded', ensureStyle);
-  window.addEventListener('blur', function() {
-    var root = document.documentElement;
-    if (root) {
-      root.classList.remove('webapp-blur-off');
-      root.classList.add('webapp-blur-on');
-    }
-  });
-  window.addEventListener('keydown', function(e) {
-    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'b' || e.key === 'B')) {
-      e.preventDefault();
-      var root = document.documentElement;
-      if (!root) return;
-      if (root.classList.contains('webapp-blur-on')) {
-        root.classList.remove('webapp-blur-on');
-        root.classList.add('webapp-blur-off');
-      } else {
-        root.classList.remove('webapp-blur-off');
-        root.classList.add('webapp-blur-on');
+
+  if (!window.__webappPrivacyBlurInstalled) {
+    window.__webappPrivacyBlurInstalled = true;
+    document.addEventListener('DOMContentLoaded', ensureStyle);
+    window.addEventListener('blur', function() {
+      var r = document.documentElement;
+      if (r) r.setAttribute('data-webapp-blur', 'on');
+    });
+    window.addEventListener('keydown', function(e) {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'b' || e.key === 'B')) {
+        e.preventDefault();
+        var r = document.documentElement;
+        if (!r) return;
+        var cur = r.getAttribute('data-webapp-blur');
+        r.setAttribute('data-webapp-blur', cur === 'off' ? 'on' : 'off');
       }
-    }
-  }, true);
+    }, true);
+  }
+  return 'installed';
 })();"#;
 
 #[derive(Debug, Deserialize)]
 struct CdpTarget {
-    id: String,
     #[serde(rename = "type")]
     kind: String,
+    url: Option<String>,
     #[serde(rename = "webSocketDebuggerUrl")]
     ws_url: Option<String>,
 }
@@ -119,7 +125,8 @@ fn ws_send_text_frame(stream: &mut TcpStream, text: &str) -> std::io::Result<()>
     let mut mask = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut mask);
     let frame = ws_build_masked_text_frame(text.as_bytes(), mask);
-    stream.write_all(&frame)
+    stream.write_all(&frame)?;
+    stream.flush()
 }
 
 fn parse_ws_url(ws_url: &str) -> Option<(String, String)> {
@@ -199,59 +206,54 @@ pub fn inject_blur_into_target(ws_url: &str) -> bool {
     }
 
     let mut stream = reader.into_inner();
-    let msg1 = serde_json::json!({
+    let msg = serde_json::json!({
         "id": 1,
-        "method": "Page.enable",
-        "params": {}
-    })
-    .to_string();
-    let msg2 = serde_json::json!({
-        "id": 2,
-        "method": "Page.addScriptToEvaluateOnNewDocument",
-        "params": { "source": PRIVACY_BLUR_JS }
-    })
-    .to_string();
-    let msg3 = serde_json::json!({
-        "id": 3,
         "method": "Runtime.evaluate",
-        "params": { "expression": PRIVACY_BLUR_JS }
+        "params": {
+            "expression": PRIVACY_BLUR_JS,
+            "awaitPromise": false,
+            "returnByValue": true
+        }
     })
     .to_string();
 
-    if ws_send_text_frame(&mut stream, &msg1).is_err()
-        || ws_send_text_frame(&mut stream, &msg2).is_err()
-        || ws_send_text_frame(&mut stream, &msg3).is_err()
-    {
+    if ws_send_text_frame(&mut stream, &msg).is_err() {
         return false;
     }
 
-    let mut discard = [0u8; 512];
-    let _ = stream.read(&mut discard);
-    true
+    // Wait for Chrome's CDP reply frame so evaluation completes before closing socket
+    let mut reply = [0u8; 2048];
+    matches!(stream.read(&mut reply), Ok(n) if n > 0)
 }
 
 pub fn spawn_blur_injector(port: u16, stop: Arc<AtomicBool>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let list_url = format!("http://127.0.0.1:{port}/json/list");
-        let mut injected: HashSet<String> = HashSet::new();
 
         while !stop.load(Ordering::Relaxed) {
             if let Ok(resp) = ureq::get(&list_url).timeout(Duration::from_secs(2)).call() {
                 if let Ok(body) = resp.into_string() {
                     if let Ok(targets) = serde_json::from_str::<Vec<CdpTarget>>(&body) {
                         for target in targets {
-                            if target.kind == "page" && !injected.contains(&target.id) {
-                                if let Some(ws_url) = target.ws_url.as_deref() {
-                                    if inject_blur_into_target(ws_url) {
-                                        injected.insert(target.id);
-                                    }
-                                }
+                            if target.kind != "page" {
+                                continue;
+                            }
+                            let is_http = target
+                                .url
+                                .as_deref()
+                                .map(|u| u.starts_with("http://") || u.starts_with("https://"))
+                                .unwrap_or(false);
+                            if !is_http {
+                                continue;
+                            }
+                            if let Some(ws_url) = target.ws_url.as_deref() {
+                                let _ = inject_blur_into_target(ws_url);
                             }
                         }
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(1200));
         }
     })
 }
@@ -295,6 +297,7 @@ mod tests {
         assert!(PRIVACY_BLUR_JS.contains("whatsapp\\.com"));
         assert!(PRIVACY_BLUR_JS.contains("#pane-side"));
         assert!(PRIVACY_BLUR_JS.contains("#main"));
-        assert!(PRIVACY_BLUR_JS.contains("webapp-blur-on"));
+        assert!(PRIVACY_BLUR_JS.contains("data-webapp-blur"));
+        assert!(PRIVACY_BLUR_JS.contains(r#"[role="grid"]"#));
     }
 }

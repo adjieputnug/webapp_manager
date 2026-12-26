@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "webapp-manager"
-version = "2.3.0"
+version = "2.3.1"
 dependencies = [
  "ab_glyph",
  "eframe",
