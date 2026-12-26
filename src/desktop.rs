@@ -333,7 +333,11 @@ pub fn load_webapps() -> Vec<WebApp> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("webapp-") && n.ends_with(".desktop"))
+                .map(|n| {
+                    n.starts_with("webapp-")
+                        && n.ends_with(".desktop")
+                        && n != "webapp-manager.desktop"
+                })
                 .unwrap_or(false)
         })
         .collect();
@@ -474,6 +478,43 @@ pub fn delete_webapp(item: &WebApp, remove_data: bool) {
     refresh_desktop_caches();
 }
 
+pub fn is_whatsapp_url(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&trimmed);
+    let host = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    host == "whatsapp.com" || host.ends_with(".whatsapp.com")
+}
+
+pub fn set_webapp_privacy_blur(item: &WebApp, enabled: bool) -> std::io::Result<()> {
+    let browser = BrowserOption {
+        label: item.browser_target.clone(),
+        kind: item.browser_kind.clone(),
+        target: item.browser_target.clone(),
+    };
+    save_webapp(
+        &item.name,
+        &item.url,
+        &browser,
+        &item.icon,
+        Some(item),
+        item.use_x11,
+        item.mute_audio,
+        enabled,
+        item.locked,
+        None,
+        item.idle_timeout_minutes,
+    )
+}
+
 pub fn launch_webapp(item: &WebApp) {
     if item.exec.is_empty() {
         return;
@@ -501,6 +542,9 @@ mod tests {
         assert_eq!(slugify("///"), "webapp");
         assert_eq!(normalize_url("gemini.google.com"), "https://gemini.google.com");
         assert_eq!(normalize_url("http://localhost:8080"), "http://localhost:8080");
+        assert!(is_whatsapp_url("https://web.whatsapp.com/"));
+        assert!(is_whatsapp_url("whatsapp.com"));
+        assert!(!is_whatsapp_url("https://gemini.google.com"));
     }
 
     #[test]
