@@ -19,6 +19,7 @@ struct FormState {
     icon_input: String,
     use_x11: bool,
     mute_audio: bool,
+    privacy_blur: bool,
     want_lock: bool,
     was_locked: bool,
     current_pwd: String,
@@ -112,6 +113,7 @@ impl WebAppManagerApp {
             icon_input: String::new(),
             use_x11: has_display,
             mute_audio: false,
+            privacy_blur: false,
             want_lock: false,
             was_locked: false,
             current_pwd: String::new(),
@@ -139,6 +141,7 @@ impl WebAppManagerApp {
             icon_input: app.icon.clone(),
             use_x11: app.use_x11,
             mute_audio: app.mute_audio,
+            privacy_blur: app.privacy_blur,
             want_lock: app.locked,
             was_locked: app.locked,
             current_pwd: String::new(),
@@ -226,6 +229,10 @@ impl WebAppManagerApp {
                 ui.checkbox(
                     &mut form.mute_audio,
                     "Mute audio (turn off notification & media sounds)",
+                );
+                ui.checkbox(
+                    &mut form.privacy_blur,
+                    "Auto-blur text content (hover to reveal, Alt+B to toggle)",
                 );
                 ui.checkbox(&mut form.want_lock, "Require Password Lock on launch");
                 ui.add_space(4.0);
@@ -344,6 +351,7 @@ impl WebAppManagerApp {
                                     existing,
                                     form.use_x11,
                                     form.mute_audio,
+                                    form.privacy_blur,
                                     form.want_lock,
                                     new_pwd,
                                     form.idle_minutes,
