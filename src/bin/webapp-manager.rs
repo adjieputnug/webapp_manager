@@ -6,8 +6,8 @@ use webapp_manager::config::{
     MAX_IDLE_TIMEOUT_MINUTES,
 };
 use webapp_manager::desktop::{
-    delete_webapp, discover_browsers, launch_webapp, load_webapps, normalize_url, save_webapp,
-    BrowserOption, WebApp,
+    delete_webapp, discover_browsers, is_whatsapp_url, launch_webapp, load_webapps,
+    normalize_url, save_webapp, set_webapp_privacy_blur, BrowserOption, WebApp,
 };
 use webapp_manager::prompts::browse_icon_file;
 
@@ -230,10 +230,12 @@ impl WebAppManagerApp {
                     &mut form.mute_audio,
                     "Mute audio (turn off notification & media sounds)",
                 );
-                ui.checkbox(
-                    &mut form.privacy_blur,
-                    "Auto-blur text content (hover to reveal, Alt+B to toggle)",
-                );
+                if is_whatsapp_url(&form.url) {
+                    ui.checkbox(
+                        &mut form.privacy_blur,
+                        "Auto-blur text content (hover to reveal, Alt+B to toggle)",
+                    );
+                }
                 ui.checkbox(&mut form.want_lock, "Require Password Lock on launch");
                 ui.add_space(4.0);
 
@@ -343,6 +345,7 @@ impl WebAppManagerApp {
                                 } else {
                                     Some(form.pwd.as_str())
                                 };
+                                let enable_blur = is_whatsapp_url(&url) && form.privacy_blur;
                                 match save_webapp(
                                     &name,
                                     &url,
@@ -351,7 +354,7 @@ impl WebAppManagerApp {
                                     existing,
                                     form.use_x11,
                                     form.mute_audio,
-                                    form.privacy_blur,
+                                    enable_blur,
                                     form.want_lock,
                                     new_pwd,
                                     form.idle_minutes,
@@ -487,6 +490,7 @@ impl eframe::App for WebAppManagerApp {
 
                 let table_height = (ui.available_height() - 44.0).max(160.0);
                 let mut double_clicked_idx: Option<usize> = None;
+                let mut blur_toggle: Option<(usize, bool)> = None;
 
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -495,7 +499,7 @@ impl eframe::App for WebAppManagerApp {
                         .show(ui, |ui| {
                             egui::Grid::new("webapps_table")
                                 .striped(true)
-                                .num_columns(6)
+                                .num_columns(7)
                                 .spacing([14.0, 6.0])
                                 .min_col_width(28.0)
                                 .show(ui, |ui| {
@@ -504,10 +508,11 @@ impl eframe::App for WebAppManagerApp {
                                     ui.strong("URL");
                                     ui.strong("Browser");
                                     ui.strong("Audio");
+                                    ui.strong("Blur");
                                     ui.strong("Lock");
                                     ui.end_row();
 
-                                    let snapshot: Vec<(usize, String, String, String, String, bool, bool, u32)> = self
+                                    let snapshot: Vec<(usize, String, String, String, String, bool, bool, bool, u32)> = self
                                         .webapps
                                         .iter()
                                         .enumerate()
@@ -519,13 +524,14 @@ impl eframe::App for WebAppManagerApp {
                                                 a.url.clone(),
                                                 a.browser_target.clone(),
                                                 a.mute_audio,
+                                                a.privacy_blur,
                                                 a.locked,
                                                 a.idle_timeout_minutes,
                                             )
                                         })
                                         .collect();
 
-                                    for (idx, icon_path, name, url, browser, muted, locked, mins) in snapshot {
+                                    for (idx, icon_path, name, url, browser, muted, blur_on, locked, mins) in snapshot {
                                         if let Some(tex) = self.icon_texture(ctx, &icon_path) {
                                             ui.image((tex.id(), egui::vec2(24.0, 24.0)));
                                         } else {
@@ -546,6 +552,17 @@ impl eframe::App for WebAppManagerApp {
                                         }
                                         ui.label(&browser);
                                         ui.label(if muted { "Muted" } else { "On" });
+
+                                        if is_whatsapp_url(&url) {
+                                            let mut checked = blur_on;
+                                            let lbl = if checked { "On" } else { "Off" };
+                                            if ui.checkbox(&mut checked, lbl).changed() {
+                                                blur_toggle = Some((idx, checked));
+                                            }
+                                        } else {
+                                            ui.label("—");
+                                        }
+
                                         let lock_lbl = if locked {
                                             if mins > 0 {
                                                 format!("Locked ({mins}m)")
@@ -561,6 +578,17 @@ impl eframe::App for WebAppManagerApp {
                                 });
                         });
                 });
+
+                if let Some((idx, new_blur)) = blur_toggle {
+                    if let Some(app) = self.webapps.get(idx).cloned() {
+                        match set_webapp_privacy_blur(&app, new_blur) {
+                            Ok(()) => self.reload(),
+                            Err(e) => {
+                                self.status_error = Some(format!("Failed to update blur: {e}"));
+                            }
+                        }
+                    }
+                }
 
                 if let Some(idx) = double_clicked_idx {
                     if let Some(app) = self.webapps.get(idx) {
@@ -629,7 +657,7 @@ impl eframe::App for WebAppManagerApp {
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 460.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 460.0]),
         ..Default::default()
     };
     eframe::run_native(
