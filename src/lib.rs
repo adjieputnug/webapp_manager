@@ -1,3 +1,4 @@
+pub mod blur;
 pub mod config;
 pub mod desktop;
 pub mod icons;

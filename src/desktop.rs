@@ -35,6 +35,7 @@ pub struct WebApp {
     pub browser_target: String,
     pub use_x11: bool,
     pub mute_audio: bool,
+    pub privacy_blur: bool,
     pub exec: String,
     pub locked: bool,
     pub idle_timeout_minutes: u32,
@@ -237,7 +238,8 @@ pub fn parse_webapp_desktop(
     let mut tokens: Vec<String> = shlex::split(&exec_str)
         .unwrap_or_else(|| exec_str.split_whitespace().map(str::to_string).collect());
 
-    let mut wrapped_lock = false;
+    let mut wrapped_launcher = false;
+    let mut privacy_blur = false;
     if let Some(first) = tokens.first() {
         let is_launcher = Path::new(first)
             .file_name()
@@ -245,7 +247,8 @@ pub fn parse_webapp_desktop(
             == Some("webapp-launch");
         if is_launcher {
             if let Some(pos) = tokens.iter().position(|t| t == "--") {
-                wrapped_lock = true;
+                wrapped_launcher = true;
+                privacy_blur = tokens[1..pos].iter().any(|t| t == "--privacy-blur");
                 tokens = tokens[pos + 1..].to_vec();
             }
         }
@@ -289,7 +292,7 @@ pub fn parse_webapp_desktop(
         .unwrap_or(&wm_class)
         .to_string();
     let lock_entry = locks.get(&wm_class);
-    let locked = wrapped_lock || lock_entry.is_some();
+    let locked = lock_entry.is_some() || (wrapped_launcher && !privacy_blur);
     let idle_timeout_minutes = lock_entry
         .map(|e| effective_idle_timeout(e, default_idle))
         .unwrap_or(default_idle);
@@ -308,6 +311,7 @@ pub fn parse_webapp_desktop(
         browser_target,
         use_x11,
         mute_audio,
+        privacy_blur,
         exec: exec_str,
         locked,
         idle_timeout_minutes,
@@ -355,6 +359,7 @@ pub fn save_webapp(
     existing: Option<&WebApp>,
     use_x11: bool,
     mute_audio: bool,
+    privacy_blur: bool,
     want_lock: bool,
     new_password: Option<&str>,
     idle_timeout_minutes: u32,
@@ -407,7 +412,7 @@ pub fn save_webapp(
     };
 
     let mut locks = load_locks();
-    let exec_cmd = if want_lock {
+    if want_lock {
         let mut entry = if let Some(pwd) = new_password {
             hash_password(pwd, Some(idle_timeout_minutes))
         } else if let Some(mut old_entry) = locks.remove(&wm_class) {
@@ -422,16 +427,20 @@ pub fn save_webapp(
         entry.idle_timeout_minutes = Some(idle_timeout_minutes);
         locks.insert(wm_class.clone(), entry);
         save_locks(&locks)?;
+    } else if locks.remove(&wm_class).is_some() {
+        save_locks(&locks)?;
+    }
+
+    let exec_cmd = if want_lock || privacy_blur {
+        let blur_flag = if privacy_blur { " --privacy-blur" } else { "" };
         format!(
-            "{} {} -- {}",
+            "{} {}{} -- {}",
             quote_arg(&launcher_bin().to_string_lossy()),
             wm_class,
+            blur_flag,
             browser_cmd
         )
     } else {
-        if locks.remove(&wm_class).is_some() {
-            save_locks(&locks)?;
-        }
         browser_cmd
     };
 
@@ -516,8 +525,17 @@ mod tests {
         fs::write(
             &locked_path,
             "[Desktop Entry]\nType=Application\nName=Mail\n\
-             Exec=/home/user/.local/bin/webapp-launch webapp-mail -- chromium --user-data-dir=/tmp/mail --app=https://mail.example --mute-audio --class=webapp-mail\n\
+             Exec=/home/user/.local/bin/webapp-launch webapp-mail --privacy-blur -- chromium --user-data-dir=/tmp/mail --app=https://mail.example --mute-audio --class=webapp-mail\n\
              Icon=/tmp/mail.png\n",
+        )
+        .unwrap();
+
+        let blur_only_path = dir.join("webapp-chat.desktop");
+        fs::write(
+            &blur_only_path,
+            "[Desktop Entry]\nType=Application\nName=Chat\n\
+             Exec=/home/user/.local/bin/webapp-launch webapp-chat --privacy-blur -- chromium --user-data-dir=/tmp/chat --app=https://chat.example --class=webapp-chat\n\
+             Icon=/tmp/chat.png\n",
         )
         .unwrap();
 
@@ -530,6 +548,7 @@ mod tests {
         assert_eq!(u.browser_target, "com.google.Chrome");
         assert!(u.use_x11);
         assert!(!u.mute_audio);
+        assert!(!u.privacy_blur);
         assert!(!u.locked);
 
         let l = parse_webapp_desktop(&locked_path, &locks, 5).unwrap();
@@ -538,8 +557,13 @@ mod tests {
         assert_eq!(l.browser_target, "chromium");
         assert!(!l.use_x11);
         assert!(l.mute_audio);
+        assert!(l.privacy_blur);
         assert!(l.locked);
         assert_eq!(l.idle_timeout_minutes, 12);
+
+        let b = parse_webapp_desktop(&blur_only_path, &locks, 5).unwrap();
+        assert!(b.privacy_blur);
+        assert!(!b.locked);
 
         let _ = fs::remove_dir_all(&dir);
     }

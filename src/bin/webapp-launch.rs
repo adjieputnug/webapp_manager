@@ -1,6 +1,10 @@
 use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
+use webapp_manager::blur::{pick_free_port, spawn_blur_injector};
 use webapp_manager::config::{get_default_idle_timeout, load_locks, MAX_IDLE_TIMEOUT_MINUTES};
 use webapp_manager::idle::{
     extract_user_data_dir, is_webapp_running, terminate_webapp, wait_for_idle_or_exit, WatchResult,
@@ -25,6 +29,35 @@ fn exec_browser(cmd: &[String]) -> ! {
     std::process::exit(1);
 }
 
+fn spawn_browser_with_optional_blur(
+    cmd: &[String],
+    privacy_blur: bool,
+) -> std::io::Result<(Child, Option<(Arc<AtomicBool>, JoinHandle<()>)>)> {
+    let mut effective_cmd = cmd.to_vec();
+    let mut injector = None;
+
+    if privacy_blur {
+        if let Some(port) = pick_free_port() {
+            effective_cmd.push(format!("--remote-debugging-port={port}"));
+            let stop = Arc::new(AtomicBool::new(false));
+            let handle = spawn_blur_injector(port, Arc::clone(&stop));
+            injector = Some((stop, handle));
+        }
+    }
+
+    let child = Command::new(&effective_cmd[0])
+        .args(&effective_cmd[1..])
+        .spawn()?;
+    Ok((child, injector))
+}
+
+fn stop_injector(injector: Option<(Arc<AtomicBool>, JoinHandle<()>)>) {
+    if let Some((stop, handle)) = injector {
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
 
@@ -38,41 +71,51 @@ fn main() -> ExitCode {
         };
     }
 
-    if args.len() < 4 || args[2] != "--" {
-        eprintln!("Usage: webapp-launch <slug> -- <command> [args...]");
+    let Some(sep) = args.iter().position(|a| a == "--") else {
+        eprintln!("Usage: webapp-launch <slug> [--privacy-blur] -- <command> [args...]");
+        return ExitCode::from(2);
+    };
+    if sep < 2 || sep + 1 >= args.len() {
+        eprintln!("Usage: webapp-launch <slug> [--privacy-blur] -- <command> [args...]");
         return ExitCode::from(2);
     }
 
     let slug = &args[1];
-    let cmd = &args[3..];
+    let privacy_blur = args[2..sep].iter().any(|a| a == "--privacy-blur");
+    let cmd = &args[sep + 1..];
+    let display_name = display_name_from_slug(slug);
+    let user_data_dir = extract_user_data_dir(cmd);
 
-    if !load_locks().contains_key(slug) {
+    let is_locked = load_locks().contains_key(slug);
+    if !is_locked && !privacy_blur {
         exec_browser(cmd);
     }
 
-    let display_name = display_name_from_slug(slug);
-    if !unlock_via_lock_screen(slug, false) {
+    if is_locked && !unlock_via_lock_screen(slug, false) {
         return ExitCode::from(1);
     }
 
-    let user_data_dir = extract_user_data_dir(cmd);
-
     loop {
         let locks = load_locks();
-        let Some(entry) = locks.get(slug) else {
-            exec_browser(cmd);
-        };
-        let timeout_min = entry
-            .idle_timeout_minutes
-            .unwrap_or_else(get_default_idle_timeout)
-            .min(MAX_IDLE_TIMEOUT_MINUTES);
-
-        if timeout_min == 0 {
+        let entry = locks.get(slug);
+        if entry.is_none() && !privacy_blur {
             exec_browser(cmd);
         }
 
-        let mut child = match Command::new(&cmd[0]).args(&cmd[1..]).spawn() {
-            Ok(c) => c,
+        let timeout_min = entry
+            .map(|e| {
+                e.idle_timeout_minutes
+                    .unwrap_or_else(get_default_idle_timeout)
+                    .min(MAX_IDLE_TIMEOUT_MINUTES)
+            })
+            .unwrap_or(0);
+
+        if timeout_min == 0 && !privacy_blur {
+            exec_browser(cmd);
+        }
+
+        let (mut child, injector) = match spawn_browser_with_optional_blur(cmd, privacy_blur) {
+            Ok(pair) => pair,
             Err(err) => {
                 show_error(
                     &format!("Launch {display_name}"),
@@ -84,13 +127,26 @@ fn main() -> ExitCode {
 
         std::thread::sleep(Duration::from_secs(2));
         if !is_webapp_running(&mut child, user_data_dir.as_deref()) {
+            stop_injector(injector);
+            return ExitCode::SUCCESS;
+        }
+
+        if timeout_min == 0 {
+            while is_webapp_running(&mut child, user_data_dir.as_deref()) {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            stop_injector(injector);
             return ExitCode::SUCCESS;
         }
 
         let timeout_ms = timeout_min.saturating_mul(60_000);
         match wait_for_idle_or_exit(&mut child, user_data_dir.as_deref(), timeout_ms) {
-            WatchResult::Exited => return ExitCode::SUCCESS,
+            WatchResult::Exited => {
+                stop_injector(injector);
+                return ExitCode::SUCCESS;
+            }
             WatchResult::Idle => {
+                stop_injector(injector);
                 terminate_webapp(&mut child, user_data_dir.as_deref());
                 if !unlock_via_lock_screen(slug, true) {
                     return ExitCode::from(1);
