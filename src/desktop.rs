@@ -34,6 +34,7 @@ pub struct WebApp {
     pub browser_kind: BrowserKind,
     pub browser_target: String,
     pub use_x11: bool,
+    pub mute_audio: bool,
     pub exec: String,
     pub locked: bool,
     pub idle_timeout_minutes: u32,
@@ -293,6 +294,7 @@ pub fn parse_webapp_desktop(
         .map(|e| effective_idle_timeout(e, default_idle))
         .unwrap_or(default_idle);
     let use_x11 = tokens.iter().any(|t| t == "--ozone-platform=x11");
+    let mute_audio = tokens.iter().any(|t| t == "--mute-audio");
 
     Some(WebApp {
         path: path.to_path_buf(),
@@ -305,6 +307,7 @@ pub fn parse_webapp_desktop(
         browser_kind,
         browser_target,
         use_x11,
+        mute_audio,
         exec: exec_str,
         locked,
         idle_timeout_minutes,
@@ -351,6 +354,7 @@ pub fn save_webapp(
     icon_input: &str,
     existing: Option<&WebApp>,
     use_x11: bool,
+    mute_audio: bool,
     want_lock: bool,
     new_password: Option<&str>,
     idle_timeout_minutes: u32,
@@ -387,17 +391,18 @@ pub fn save_webapp(
 
     let wm_class = format!("webapp-{slug}");
     let ozone_flag = if use_x11 { " --ozone-platform=x11" } else { "" };
+    let mute_flag = if mute_audio { " --mute-audio" } else { "" };
     let pdir_quoted = quote_arg(&pdir.to_string_lossy());
     let url_quoted = quote_arg(url);
 
     let browser_cmd = match browser.kind {
         BrowserKind::Flatpak => format!(
-            "flatpak run {} --user-data-dir={} --app={}{} --class={}",
-            browser.target, pdir_quoted, url_quoted, ozone_flag, wm_class
+            "flatpak run {} --user-data-dir={} --app={}{}{} --class={}",
+            browser.target, pdir_quoted, url_quoted, ozone_flag, mute_flag, wm_class
         ),
         BrowserKind::Native => format!(
-            "{} --user-data-dir={} --app={}{} --class={}",
-            browser.target, pdir_quoted, url_quoted, ozone_flag, wm_class
+            "{} --user-data-dir={} --app={}{}{} --class={}",
+            browser.target, pdir_quoted, url_quoted, ozone_flag, mute_flag, wm_class
         ),
     };
 
@@ -511,7 +516,7 @@ mod tests {
         fs::write(
             &locked_path,
             "[Desktop Entry]\nType=Application\nName=Mail\n\
-             Exec=/home/user/.local/bin/webapp-launch webapp-mail -- chromium --user-data-dir=/tmp/mail --app=https://mail.example --class=webapp-mail\n\
+             Exec=/home/user/.local/bin/webapp-launch webapp-mail -- chromium --user-data-dir=/tmp/mail --app=https://mail.example --mute-audio --class=webapp-mail\n\
              Icon=/tmp/mail.png\n",
         )
         .unwrap();
@@ -524,6 +529,7 @@ mod tests {
         assert_eq!(u.browser_kind, BrowserKind::Flatpak);
         assert_eq!(u.browser_target, "com.google.Chrome");
         assert!(u.use_x11);
+        assert!(!u.mute_audio);
         assert!(!u.locked);
 
         let l = parse_webapp_desktop(&locked_path, &locks, 5).unwrap();
@@ -531,6 +537,7 @@ mod tests {
         assert_eq!(l.browser_kind, BrowserKind::Native);
         assert_eq!(l.browser_target, "chromium");
         assert!(!l.use_x11);
+        assert!(l.mute_audio);
         assert!(l.locked);
         assert_eq!(l.idle_timeout_minutes, 12);
 

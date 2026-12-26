@@ -18,6 +18,7 @@ struct FormState {
     browser_idx: usize,
     icon_input: String,
     use_x11: bool,
+    mute_audio: bool,
     want_lock: bool,
     was_locked: bool,
     current_pwd: String,
@@ -110,6 +111,7 @@ impl WebAppManagerApp {
             browser_idx: 0,
             icon_input: String::new(),
             use_x11: has_display,
+            mute_audio: false,
             want_lock: false,
             was_locked: false,
             current_pwd: String::new(),
@@ -136,6 +138,7 @@ impl WebAppManagerApp {
             browser_idx,
             icon_input: app.icon.clone(),
             use_x11: app.use_x11,
+            mute_audio: app.mute_audio,
             want_lock: app.locked,
             was_locked: app.locked,
             current_pwd: String::new(),
@@ -219,6 +222,10 @@ impl WebAppManagerApp {
                 ui.checkbox(
                     &mut form.use_x11,
                     "Use X11/XWayland mode for stable taskbar icons (recommended)",
+                );
+                ui.checkbox(
+                    &mut form.mute_audio,
+                    "Mute audio (turn off notification & media sounds)",
                 );
                 ui.checkbox(&mut form.want_lock, "Require Password Lock on launch");
                 ui.add_space(4.0);
@@ -336,6 +343,7 @@ impl WebAppManagerApp {
                                     &form.icon_input,
                                     existing,
                                     form.use_x11,
+                                    form.mute_audio,
                                     form.want_lock,
                                     new_pwd,
                                     form.idle_minutes,
@@ -479,7 +487,7 @@ impl eframe::App for WebAppManagerApp {
                         .show(ui, |ui| {
                             egui::Grid::new("webapps_table")
                                 .striped(true)
-                                .num_columns(5)
+                                .num_columns(6)
                                 .spacing([14.0, 6.0])
                                 .min_col_width(28.0)
                                 .show(ui, |ui| {
@@ -487,10 +495,11 @@ impl eframe::App for WebAppManagerApp {
                                     ui.strong("Name");
                                     ui.strong("URL");
                                     ui.strong("Browser");
+                                    ui.strong("Audio");
                                     ui.strong("Lock");
                                     ui.end_row();
 
-                                    let snapshot: Vec<(usize, String, String, String, String, bool, u32)> = self
+                                    let snapshot: Vec<(usize, String, String, String, String, bool, bool, u32)> = self
                                         .webapps
                                         .iter()
                                         .enumerate()
@@ -501,13 +510,14 @@ impl eframe::App for WebAppManagerApp {
                                                 a.name.clone(),
                                                 a.url.clone(),
                                                 a.browser_target.clone(),
+                                                a.mute_audio,
                                                 a.locked,
                                                 a.idle_timeout_minutes,
                                             )
                                         })
                                         .collect();
 
-                                    for (idx, icon_path, name, url, browser, locked, mins) in snapshot {
+                                    for (idx, icon_path, name, url, browser, muted, locked, mins) in snapshot {
                                         if let Some(tex) = self.icon_texture(ctx, &icon_path) {
                                             ui.image((tex.id(), egui::vec2(24.0, 24.0)));
                                         } else {
@@ -527,6 +537,7 @@ impl eframe::App for WebAppManagerApp {
                                             self.selected = Some(idx);
                                         }
                                         ui.label(&browser);
+                                        ui.label(if muted { "Muted" } else { "On" });
                                         let lock_lbl = if locked {
                                             if mins > 0 {
                                                 format!("Locked ({mins}m)")
