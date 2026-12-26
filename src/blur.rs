@@ -21,11 +21,11 @@ pub const PRIVACY_BLUR_JS: &str = r#"(function(){
   var css = isWhatsApp ? [
     'html[data-webapp-blur="on"] #pane-side [role="listitem"],',
     'html[data-webapp-blur="on"] #pane-side [role="row"],',
-    'html[data-webapp-blur="on"] #app [role="grid"] [role="listitem"],',
+    'html[data-webapp-blur="on"] #app [role="listitem"],',
     'html[data-webapp-blur="on"] #app [role="grid"] [role="row"] { filter: blur(6px); transition: filter 0.15s ease; }',
     'html[data-webapp-blur="on"] #pane-side [role="listitem"]:hover,',
     'html[data-webapp-blur="on"] #pane-side [role="row"]:hover,',
-    'html[data-webapp-blur="on"] #app [role="grid"] [role="listitem"]:hover,',
+    'html[data-webapp-blur="on"] #app [role="listitem"]:hover,',
     'html[data-webapp-blur="on"] #app [role="grid"] [role="row"]:hover { filter: none !important; }',
     'html[data-webapp-blur="on"] #main [data-testid="msg-container"],',
     'html[data-webapp-blur="on"] #main .message-in,',
@@ -299,5 +299,6 @@ mod tests {
         assert!(PRIVACY_BLUR_JS.contains("#main"));
         assert!(PRIVACY_BLUR_JS.contains("data-webapp-blur"));
         assert!(PRIVACY_BLUR_JS.contains(r#"[role="grid"]"#));
+        assert!(PRIVACY_BLUR_JS.contains(r#"#app [role="listitem"]"#));
     }
 }
