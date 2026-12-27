@@ -4,3 +4,4 @@ pub mod desktop;
 pub mod icons;
 pub mod idle;
 pub mod prompts;
+pub mod tray;

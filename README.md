@@ -10,6 +10,7 @@ A lightweight **Rust** (`eframe`/`egui`) desktop application for creating and ma
 - **Optional X11/XWayland mode:** Toggle `--ozone-platform=x11` per Web App (enabled by default when `$DISPLAY` is present) so `StartupWMClass=webapp-<slug>` taskbar/dock icons stay consistent.
 - **Per-WebApp Mute Audio:** Optionally pass `--mute-audio` per Web App to silence notification sounds and media audio.
 - **WhatsApp Auto-Blur (Privacy Blur):** Toggleable directly from the main WebApp Manager list (**Blur** `On`/`Off`) or Edit dialog for WhatsApp Web — blurs chat lists, archived/locked chats, messages, headers, and compose input automatically on launch (hover to reveal, `Alt+B` to toggle temporarily, and automatically re-blurs when the window loses focus).
+- **Close to System Tray & Single-Instance Restore:** Every WebApp stays accessible in the System Tray (StatusNotifierItem) when its window is closed (`X`). Re-open it by clicking the tray icon, launching from the Start Menu, or clicking its Task Manager shortcut; right-click the tray icon and choose **Quit** to exit completely.
 - **Broad browser detection:** Supports Google Chrome, Chromium, Brave, Microsoft Edge, and Vivaldi (Flatpak or native system packages).
 - **Auto Icon Fetch:** Automatically downloads the site's favicon (with a clean fallback badge using system fonts via `fc-match` or common distro paths when offline) or lets you pick a custom icon.
 - **Per-WebApp Password Lock & Idle Auto-Lock:** Optionally protect any WebApp with a built-in full-window dark lock screen (matching the WebApp's own name and icon, inspired by Whatsie) on both initial launch and idle lockout — no system popup dialogs required (configurable globally via **Idle Lockout...** or per WebApp). Passwords are stored securely as salted PBKDF2-SHA256 hashes in `~/.config/webapp-manager/locks.json` (`0600`), and default idle settings in `~/.config/webapp-manager/config.json`.
@@ -61,5 +62,6 @@ This project is licensed under the **MIT License** — see [LICENSE](LICENSE) fo
   - [pbkdf2 / sha2 / hmac / subtle / rand / hex](https://github.com/RustCrypto) (MIT / Apache-2.0)
   - [image](https://github.com/image-rs/image) & [ab_glyph](https://github.com/alexheretic/ab-glyph) (MIT / Apache-2.0)
   - [ureq](https://github.com/algesten/ureq) (MIT / Apache-2.0)
+  - [ksni](https://github.com/iovxw/ksni) / [zbus](https://github.com/dbus2/zbus) (MIT) for System Tray (StatusNotifierItem) integration
   - Chromium-based browsers (Google Chrome, Chromium, Brave, Microsoft Edge, Vivaldi)
   - Google's favicon service (`https://www.google.com/s2/favicons`) for optional automatic website icon fetching

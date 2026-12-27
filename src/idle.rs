@@ -1,4 +1,5 @@
 use crate::desktop::which;
+use crate::tray::TrayEvent;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -6,12 +7,14 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchResult {
     Idle,
     Exited,
+    Quit,
 }
 
 pub fn extract_user_data_dir(cmd: &[String]) -> Option<String> {
@@ -137,6 +140,8 @@ pub fn wait_for_idle_wayland(
     child: &mut Child,
     user_data_dir: Option<&str>,
     timeout_ms: u32,
+    rx: &mpsc::Receiver<TrayEvent>,
+    on_activate: &dyn Fn(),
 ) -> Option<WatchResult> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     let wl_display = std::env::var_os("WAYLAND_DISPLAY")?;
@@ -227,7 +232,13 @@ pub fn wait_for_idle_wayland(
     let fd = stream.as_raw_fd();
 
     while is_webapp_running(child, user_data_dir) {
-        if !poll_readable(fd, 1000) {
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TrayEvent::Quit => return Some(WatchResult::Quit),
+                TrayEvent::Activate => on_activate(),
+            }
+        }
+        if !poll_readable(fd, 500) {
             continue;
         }
         match stream.read(&mut tmp) {
@@ -331,18 +342,30 @@ pub fn wait_for_idle_or_exit(
     child: &mut Child,
     user_data_dir: Option<&str>,
     timeout_ms: u32,
+    rx: &mpsc::Receiver<TrayEvent>,
+    on_activate: &dyn Fn(),
 ) -> WatchResult {
-    if let Some(res) = wait_for_idle_wayland(child, user_data_dir, timeout_ms) {
+    if let Some(res) = wait_for_idle_wayland(child, user_data_dir, timeout_ms, rx, on_activate) {
         return res;
     }
 
+    let mut last_idle_check = Instant::now();
     while is_webapp_running(child, user_data_dir) {
-        if let Some(idle_ms) = get_session_idle_ms() {
-            if idle_ms >= u64::from(timeout_ms) {
-                return WatchResult::Idle;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TrayEvent::Quit => return WatchResult::Quit,
+                TrayEvent::Activate => on_activate(),
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        if last_idle_check.elapsed() >= Duration::from_secs(2) {
+            last_idle_check = Instant::now();
+            if let Some(idle_ms) = get_session_idle_ms() {
+                if idle_ms >= u64::from(timeout_ms) {
+                    return WatchResult::Idle;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 
     WatchResult::Exited

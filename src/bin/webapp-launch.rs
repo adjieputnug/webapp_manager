@@ -1,15 +1,18 @@
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use webapp_manager::blur::{pick_free_port, spawn_blur_injector};
-use webapp_manager::config::{get_default_idle_timeout, load_locks, MAX_IDLE_TIMEOUT_MINUTES};
+use webapp_manager::config::{apps_dir, get_default_idle_timeout, load_locks, MAX_IDLE_TIMEOUT_MINUTES};
+use webapp_manager::desktop::parse_webapp_desktop;
 use webapp_manager::idle::{
     extract_user_data_dir, is_webapp_running, terminate_webapp, wait_for_idle_or_exit, WatchResult,
 };
 use webapp_manager::prompts::{display_name_from_slug, run_lock_screen, show_error};
+use webapp_manager::tray::{
+    focus_existing_window, spawn_tray, start_control_socket, try_activate_existing, TrayEvent,
+};
 
 fn unlock_via_lock_screen(slug: &str, idle: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -21,12 +24,6 @@ fn unlock_via_lock_screen(slug: &str, idle: bool) -> bool {
         cmd.arg("--idle");
     }
     cmd.status().map(|s| s.success()).unwrap_or(false)
-}
-
-fn exec_browser(cmd: &[String]) -> ! {
-    let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
-    eprintln!("Failed to launch {}: {err}", cmd[0]);
-    std::process::exit(1);
 }
 
 fn spawn_browser_with_optional_blur(
@@ -58,6 +55,15 @@ fn stop_injector(injector: Option<(Arc<AtomicBool>, JoinHandle<()>)>) {
     }
 }
 
+fn resolve_app_metadata(slug: &str) -> (String, String) {
+    let desktop_path = apps_dir().join(format!("{slug}.desktop"));
+    let locks = load_locks();
+    let default_idle = get_default_idle_timeout();
+    parse_webapp_desktop(&desktop_path, &locks, default_idle)
+        .map(|app| (app.name, app.icon))
+        .unwrap_or_else(|| (display_name_from_slug(slug), String::new()))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
 
@@ -83,75 +89,147 @@ fn main() -> ExitCode {
     let slug = &args[1];
     let privacy_blur = args[2..sep].iter().any(|a| a == "--privacy-blur");
     let cmd = &args[sep + 1..];
-    let display_name = display_name_from_slug(slug);
-    let user_data_dir = extract_user_data_dir(cmd);
 
-    let is_locked = load_locks().contains_key(slug);
-    if !is_locked && !privacy_blur {
-        exec_browser(cmd);
+    // If an instance of this WebApp is already running or minimized in tray, wake it up.
+    if try_activate_existing(slug) {
+        return ExitCode::SUCCESS;
     }
 
-    if is_locked && !unlock_via_lock_screen(slug, false) {
+    if load_locks().contains_key(slug) && !unlock_via_lock_screen(slug, false) {
         return ExitCode::from(1);
     }
 
-    loop {
-        let locks = load_locks();
-        let entry = locks.get(slug);
-        if entry.is_none() && !privacy_blur {
-            exec_browser(cmd);
-        }
+    let (app_name, icon_path) = resolve_app_metadata(slug);
+    let user_data_dir = extract_user_data_dir(cmd);
 
-        let timeout_min = entry
-            .map(|e| {
-                e.idle_timeout_minutes
-                    .unwrap_or_else(get_default_idle_timeout)
-                    .min(MAX_IDLE_TIMEOUT_MINUTES)
-            })
-            .unwrap_or(0);
+    let (tx, rx) = mpsc::channel::<TrayEvent>();
+    let stop_sock = Arc::new(AtomicBool::new(false));
+    let sock_guard = start_control_socket(slug, tx.clone(), Arc::clone(&stop_sock));
+    let tray_handle = spawn_tray(slug, &app_name, &icon_path, tx);
 
-        if timeout_min == 0 && !privacy_blur {
-            exec_browser(cmd);
-        }
+    let mut exit_code = ExitCode::SUCCESS;
+    let mut needs_unlock = false;
 
+    'outer: loop {
         let (mut child, injector) = match spawn_browser_with_optional_blur(cmd, privacy_blur) {
             Ok(pair) => pair,
             Err(err) => {
                 show_error(
-                    &format!("Launch {display_name}"),
+                    &format!("Launch {app_name}"),
                     &format!("Failed to start browser: {err}"),
                 );
-                return ExitCode::from(1);
+                exit_code = ExitCode::from(1);
+                break 'outer;
             }
         };
 
         std::thread::sleep(Duration::from_secs(2));
-        if !is_webapp_running(&mut child, user_data_dir.as_deref()) {
-            stop_injector(injector);
-            return ExitCode::SUCCESS;
-        }
 
-        if timeout_min == 0 {
-            while is_webapp_running(&mut child, user_data_dir.as_deref()) {
-                std::thread::sleep(Duration::from_secs(2));
-            }
-            stop_injector(injector);
-            return ExitCode::SUCCESS;
-        }
+        let in_tray_since;
 
-        let timeout_ms = timeout_min.saturating_mul(60_000);
-        match wait_for_idle_or_exit(&mut child, user_data_dir.as_deref(), timeout_ms) {
-            WatchResult::Exited => {
-                stop_injector(injector);
-                return ExitCode::SUCCESS;
-            }
-            WatchResult::Idle => {
-                stop_injector(injector);
-                terminate_webapp(&mut child, user_data_dir.as_deref());
-                if !unlock_via_lock_screen(slug, true) {
-                    return ExitCode::from(1);
+        if is_webapp_running(&mut child, user_data_dir.as_deref()) {
+            let locks = load_locks();
+            let timeout_min = locks
+                .get(slug)
+                .map(|e| {
+                    e.idle_timeout_minutes
+                        .unwrap_or_else(get_default_idle_timeout)
+                        .min(MAX_IDLE_TIMEOUT_MINUTES)
+                })
+                .unwrap_or(0);
+
+            let on_activate = || focus_existing_window(slug);
+
+            if timeout_min > 0 {
+                let timeout_ms = timeout_min.saturating_mul(60_000);
+                match wait_for_idle_or_exit(&mut child, user_data_dir.as_deref(), timeout_ms, &rx, &on_activate) {
+                    WatchResult::Quit => {
+                        stop_injector(injector);
+                        terminate_webapp(&mut child, user_data_dir.as_deref());
+                        break 'outer;
+                    }
+                    WatchResult::Idle => {
+                        stop_injector(injector);
+                        terminate_webapp(&mut child, user_data_dir.as_deref());
+                        if unlock_via_lock_screen(slug, true) {
+                            continue 'outer;
+                        }
+                        needs_unlock = true;
+                        in_tray_since = Instant::now();
+                    }
+                    WatchResult::Exited => {
+                        stop_injector(injector);
+                        in_tray_since = Instant::now();
+                    }
                 }
+            } else {
+                while is_webapp_running(&mut child, user_data_dir.as_deref()) {
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            TrayEvent::Quit => {
+                                stop_injector(injector);
+                                terminate_webapp(&mut child, user_data_dir.as_deref());
+                                break 'outer;
+                            }
+                            TrayEvent::Activate => on_activate(),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                stop_injector(injector);
+                in_tray_since = Instant::now();
+            }
+        } else {
+            stop_injector(injector);
+            in_tray_since = Instant::now();
+        }
+
+        if tray_handle.is_none() && sock_guard.is_none() {
+            break 'outer;
+        }
+
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(TrayEvent::Quit) => break 'outer,
+                Ok(TrayEvent::Activate) => {
+                    if load_locks().contains_key(slug) && needs_unlock {
+                        if unlock_via_lock_screen(slug, false) {
+                            needs_unlock = false;
+                            continue 'outer;
+                        }
+                    } else {
+                        continue 'outer;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !needs_unlock {
+                        if let Some(entry) = load_locks().get(slug) {
+                            let timeout_min = entry
+                                .idle_timeout_minutes
+                                .unwrap_or_else(get_default_idle_timeout)
+                                .min(MAX_IDLE_TIMEOUT_MINUTES);
+                            if timeout_min > 0
+                                && in_tray_since.elapsed()
+                                    >= Duration::from_secs(u64::from(timeout_min) * 60)
+                            {
+                                needs_unlock = true;
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
             }
         }
     }
+
+    if let Some(handle) = tray_handle {
+        handle.shutdown();
+    }
+    stop_sock.store(true, Ordering::Relaxed);
+    if let Some((sock_path, handle)) = sock_guard {
+        let _ = handle.join();
+        let _ = std::fs::remove_file(sock_path);
+    }
+
+    exit_code
 }
