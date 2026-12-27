@@ -238,7 +238,6 @@ pub fn parse_webapp_desktop(
     let mut tokens: Vec<String> = shlex::split(&exec_str)
         .unwrap_or_else(|| exec_str.split_whitespace().map(str::to_string).collect());
 
-    let mut wrapped_launcher = false;
     let mut privacy_blur = false;
     if let Some(first) = tokens.first() {
         let is_launcher = Path::new(first)
@@ -247,7 +246,6 @@ pub fn parse_webapp_desktop(
             == Some("webapp-launch");
         if is_launcher {
             if let Some(pos) = tokens.iter().position(|t| t == "--") {
-                wrapped_launcher = true;
                 privacy_blur = tokens[1..pos].iter().any(|t| t == "--privacy-blur");
                 tokens = tokens[pos + 1..].to_vec();
             }
@@ -292,7 +290,7 @@ pub fn parse_webapp_desktop(
         .unwrap_or(&wm_class)
         .to_string();
     let lock_entry = locks.get(&wm_class);
-    let locked = lock_entry.is_some() || (wrapped_launcher && !privacy_blur);
+    let locked = lock_entry.is_some();
     let idle_timeout_minutes = lock_entry
         .map(|e| effective_idle_timeout(e, default_idle))
         .unwrap_or(default_idle);
@@ -435,18 +433,14 @@ pub fn save_webapp(
         save_locks(&locks)?;
     }
 
-    let exec_cmd = if want_lock || privacy_blur {
-        let blur_flag = if privacy_blur { " --privacy-blur" } else { "" };
-        format!(
-            "{} {}{} -- {}",
-            quote_arg(&launcher_bin().to_string_lossy()),
-            wm_class,
-            blur_flag,
-            browser_cmd
-        )
-    } else {
+    let blur_flag = if privacy_blur { " --privacy-blur" } else { "" };
+    let exec_cmd = format!(
+        "{} {}{} -- {}",
+        quote_arg(&launcher_bin().to_string_lossy()),
+        wm_class,
+        blur_flag,
         browser_cmd
-    };
+    );
 
     let desktop_path = apps.join(format!("{wm_class}.desktop"));
     let desktop_content = format!(
@@ -560,7 +554,7 @@ mod tests {
         fs::write(
             &unlocked_path,
             "[Desktop Entry]\nType=Application\nName=Notes\n\
-             Exec=flatpak run com.google.Chrome --user-data-dir=/tmp/notes --app=https://notes.example --ozone-platform=x11 --class=webapp-notes\n\
+             Exec=/home/user/.local/bin/webapp-launch webapp-notes -- flatpak run com.google.Chrome --user-data-dir=/tmp/notes --app=https://notes.example --ozone-platform=x11 --class=webapp-notes\n\
              Icon=/tmp/notes.png\n",
         )
         .unwrap();
