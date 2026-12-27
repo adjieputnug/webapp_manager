@@ -1,15 +1,18 @@
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use webapp_manager::config::{
     get_default_idle_timeout, load_config, load_locks, save_config, save_locks, verify_password,
     MAX_IDLE_TIMEOUT_MINUTES,
 };
 use webapp_manager::desktop::{
     delete_webapp, discover_browsers, is_whatsapp_url, launch_webapp, load_webapps,
-    normalize_url, save_webapp, set_webapp_privacy_blur, BrowserOption, WebApp,
+    normalize_url, save_webapp, set_webapp_privacy_blur, set_webapp_tray, BrowserOption, WebApp,
 };
 use webapp_manager::prompts::browse_icon_file;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../desktop/webapp-manager.png");
 
 struct FormState {
     editing_idx: Option<usize>,
@@ -20,6 +23,7 @@ struct FormState {
     use_x11: bool,
     mute_audio: bool,
     privacy_blur: bool,
+    use_tray: bool,
     want_lock: bool,
     was_locked: bool,
     current_pwd: String,
@@ -47,6 +51,8 @@ struct WebAppManagerApp {
     form: Option<FormState>,
     delete_dialog: Option<DeleteState>,
     idle_dialog: Option<IdleSettingsState>,
+    about_open: bool,
+    app_logo_tex: Option<egui::TextureHandle>,
     status_error: Option<String>,
 }
 
@@ -62,8 +68,27 @@ impl WebAppManagerApp {
             form: None,
             delete_dialog: None,
             idle_dialog: None,
+            about_open: false,
+            app_logo_tex: None,
             status_error: None,
         }
+    }
+
+    fn ensure_app_logo(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        if self.app_logo_tex.is_none() {
+            if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
+                let rgba = img
+                    .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+                    .to_rgba8();
+                let color_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], rgba.as_raw());
+                self.app_logo_tex = Some(ctx.load_texture(
+                    "webapp_manager_logo",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        self.app_logo_tex.as_ref()
     }
 
     fn reload(&mut self) {
@@ -114,6 +139,7 @@ impl WebAppManagerApp {
             use_x11: has_display,
             mute_audio: false,
             privacy_blur: false,
+            use_tray: true,
             want_lock: false,
             was_locked: false,
             current_pwd: String::new(),
@@ -142,6 +168,7 @@ impl WebAppManagerApp {
             use_x11: app.use_x11,
             mute_audio: app.mute_audio,
             privacy_blur: app.privacy_blur,
+            use_tray: app.use_tray,
             want_lock: app.locked,
             was_locked: app.locked,
             current_pwd: String::new(),
@@ -229,6 +256,10 @@ impl WebAppManagerApp {
                 ui.checkbox(
                     &mut form.mute_audio,
                     "Mute audio (turn off notification & media sounds)",
+                );
+                ui.checkbox(
+                    &mut form.use_tray,
+                    "Keep in System Tray when closed (X)",
                 );
                 if is_whatsapp_url(&form.url) {
                     ui.checkbox(
@@ -355,6 +386,7 @@ impl WebAppManagerApp {
                                     form.use_x11,
                                     form.mute_audio,
                                     enable_blur,
+                                    form.use_tray,
                                     form.want_lock,
                                     new_pwd,
                                     form.idle_minutes,
@@ -474,12 +506,94 @@ impl WebAppManagerApp {
             self.idle_dialog = Some(dlg);
         }
     }
+
+    fn render_about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let mut keep_open = true;
+        let logo = self.ensure_app_logo(ctx).cloned();
+
+        egui::Window::new("About WebApp Manager")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(430.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    if let Some(tex) = &logo {
+                        ui.image((tex.id(), egui::vec2(64.0, 64.0)));
+                        ui.add_space(8.0);
+                    }
+                    ui.heading("WebApp Manager");
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.add_space(4.0);
+                    ui.label(
+                        "Lightweight Rust desktop manager for isolated Chromium Web Apps on Linux.",
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                egui::Grid::new("about_info_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("Author:");
+                        ui.label("adjieputnug");
+                        ui.end_row();
+
+                        ui.strong("License:");
+                        ui.label("MIT License");
+                        ui.end_row();
+
+                        ui.strong("GitHub:");
+                        ui.hyperlink_to(
+                            "github.com/adjieputnug/webapp_manager",
+                            "https://github.com/adjieputnug/webapp_manager",
+                        );
+                        ui.end_row();
+
+                        ui.strong("References:");
+                        ui.vertical(|ui| {
+                            ui.hyperlink_to(
+                                "Linux Mint WebApp Manager",
+                                "https://github.com/linuxmint/webapp-manager",
+                            );
+                            ui.hyperlink_to(
+                                "Whatsie (Lock Screen UI inspiration)",
+                                "https://github.com/ktechpit/whatsie",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.strong("Built with:");
+                        ui.label("Rust, eframe/egui, ksni/zbus, pbkdf2, image, ureq");
+                        ui.end_row();
+                    });
+
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    if ui.button("Close").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        self.about_open = keep_open;
+    }
 }
 
 impl eframe::App for WebAppManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let modal_open =
-            self.form.is_some() || self.delete_dialog.is_some() || self.idle_dialog.is_some();
+        let modal_open = self.form.is_some()
+            || self.delete_dialog.is_some()
+            || self.idle_dialog.is_some()
+            || self.about_open;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
@@ -491,6 +605,7 @@ impl eframe::App for WebAppManagerApp {
                 let table_height = (ui.available_height() - 44.0).max(160.0);
                 let mut double_clicked_idx: Option<usize> = None;
                 let mut blur_toggle: Option<(usize, bool)> = None;
+                let mut tray_toggle: Option<(usize, bool)> = None;
 
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -499,7 +614,7 @@ impl eframe::App for WebAppManagerApp {
                         .show(ui, |ui| {
                             egui::Grid::new("webapps_table")
                                 .striped(true)
-                                .num_columns(7)
+                                .num_columns(8)
                                 .spacing([14.0, 6.0])
                                 .min_col_width(28.0)
                                 .show(ui, |ui| {
@@ -508,11 +623,12 @@ impl eframe::App for WebAppManagerApp {
                                     ui.strong("URL");
                                     ui.strong("Browser");
                                     ui.strong("Audio");
+                                    ui.strong("Tray");
                                     ui.strong("Blur");
                                     ui.strong("Lock");
                                     ui.end_row();
 
-                                    let snapshot: Vec<(usize, String, String, String, String, bool, bool, bool, u32)> = self
+                                    let snapshot: Vec<(usize, String, String, String, String, bool, bool, bool, bool, u32)> = self
                                         .webapps
                                         .iter()
                                         .enumerate()
@@ -524,6 +640,7 @@ impl eframe::App for WebAppManagerApp {
                                                 a.url.clone(),
                                                 a.browser_target.clone(),
                                                 a.mute_audio,
+                                                a.use_tray,
                                                 a.privacy_blur,
                                                 a.locked,
                                                 a.idle_timeout_minutes,
@@ -531,7 +648,7 @@ impl eframe::App for WebAppManagerApp {
                                         })
                                         .collect();
 
-                                    for (idx, icon_path, name, url, browser, muted, blur_on, locked, mins) in snapshot {
+                                    for (idx, icon_path, name, url, browser, muted, tray_on, blur_on, locked, mins) in snapshot {
                                         if let Some(tex) = self.icon_texture(ctx, &icon_path) {
                                             ui.image((tex.id(), egui::vec2(24.0, 24.0)));
                                         } else {
@@ -552,6 +669,12 @@ impl eframe::App for WebAppManagerApp {
                                         }
                                         ui.label(&browser);
                                         ui.label(if muted { "Muted" } else { "On" });
+
+                                        let mut tray_checked = tray_on;
+                                        let tray_lbl = if tray_checked { "On" } else { "Off" };
+                                        if ui.checkbox(&mut tray_checked, tray_lbl).changed() {
+                                            tray_toggle = Some((idx, tray_checked));
+                                        }
 
                                         if is_whatsapp_url(&url) {
                                             let mut checked = blur_on;
@@ -578,6 +701,17 @@ impl eframe::App for WebAppManagerApp {
                                 });
                         });
                 });
+
+                if let Some((idx, new_tray)) = tray_toggle {
+                    if let Some(app) = self.webapps.get(idx).cloned() {
+                        match set_webapp_tray(&app, new_tray) {
+                            Ok(()) => self.reload(),
+                            Err(e) => {
+                                self.status_error = Some(format!("Failed to update tray: {e}"));
+                            }
+                        }
+                    }
+                }
 
                 if let Some((idx, new_blur)) = blur_toggle {
                     if let Some(app) = self.webapps.get(idx).cloned() {
@@ -644,6 +778,9 @@ impl eframe::App for WebAppManagerApp {
                         if ui.button("Refresh").clicked() {
                             self.reload();
                         }
+                        if ui.button("About").clicked() {
+                            self.about_open = true;
+                        }
                     });
                 });
             });
@@ -652,12 +789,31 @@ impl eframe::App for WebAppManagerApp {
         self.render_form_dialog(ctx);
         self.render_delete_dialog(ctx);
         self.render_idle_dialog(ctx);
+        self.render_about_dialog(ctx);
     }
 }
 
+fn load_embedded_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let rgba = img
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width: 64,
+        height: 64,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("webapp-manager")
+        .with_inner_size([880.0, 460.0]);
+    if let Some(icon) = load_embedded_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 460.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

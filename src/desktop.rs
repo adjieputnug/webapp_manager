@@ -36,6 +36,7 @@ pub struct WebApp {
     pub use_x11: bool,
     pub mute_audio: bool,
     pub privacy_blur: bool,
+    pub use_tray: bool,
     pub exec: String,
     pub locked: bool,
     pub idle_timeout_minutes: u32,
@@ -239,6 +240,7 @@ pub fn parse_webapp_desktop(
         .unwrap_or_else(|| exec_str.split_whitespace().map(str::to_string).collect());
 
     let mut privacy_blur = false;
+    let mut use_tray = false;
     if let Some(first) = tokens.first() {
         let is_launcher = Path::new(first)
             .file_name()
@@ -247,6 +249,7 @@ pub fn parse_webapp_desktop(
         if is_launcher {
             if let Some(pos) = tokens.iter().position(|t| t == "--") {
                 privacy_blur = tokens[1..pos].iter().any(|t| t == "--privacy-blur");
+                use_tray = tokens[1..pos].iter().any(|t| t == "--tray");
                 tokens = tokens[pos + 1..].to_vec();
             }
         }
@@ -310,6 +313,7 @@ pub fn parse_webapp_desktop(
         use_x11,
         mute_audio,
         privacy_blur,
+        use_tray,
         exec: exec_str,
         locked,
         idle_timeout_minutes,
@@ -362,6 +366,7 @@ pub fn save_webapp(
     use_x11: bool,
     mute_audio: bool,
     privacy_blur: bool,
+    use_tray: bool,
     want_lock: bool,
     new_password: Option<&str>,
     idle_timeout_minutes: u32,
@@ -433,14 +438,24 @@ pub fn save_webapp(
         save_locks(&locks)?;
     }
 
-    let blur_flag = if privacy_blur { " --privacy-blur" } else { "" };
-    let exec_cmd = format!(
-        "{} {}{} -- {}",
-        quote_arg(&launcher_bin().to_string_lossy()),
-        wm_class,
-        blur_flag,
+    let exec_cmd = if want_lock || privacy_blur || use_tray {
+        let mut flags = String::new();
+        if privacy_blur {
+            flags.push_str(" --privacy-blur");
+        }
+        if use_tray {
+            flags.push_str(" --tray");
+        }
+        format!(
+            "{} {}{} -- {}",
+            quote_arg(&launcher_bin().to_string_lossy()),
+            wm_class,
+            flags,
+            browser_cmd
+        )
+    } else {
         browser_cmd
-    );
+    };
 
     let desktop_path = apps.join(format!("{wm_class}.desktop"));
     let desktop_content = format!(
@@ -503,6 +518,29 @@ pub fn set_webapp_privacy_blur(item: &WebApp, enabled: bool) -> std::io::Result<
         item.use_x11,
         item.mute_audio,
         enabled,
+        item.use_tray,
+        item.locked,
+        None,
+        item.idle_timeout_minutes,
+    )
+}
+
+pub fn set_webapp_tray(item: &WebApp, enabled: bool) -> std::io::Result<()> {
+    let browser = BrowserOption {
+        label: item.browser_target.clone(),
+        kind: item.browser_kind.clone(),
+        target: item.browser_target.clone(),
+    };
+    save_webapp(
+        &item.name,
+        &item.url,
+        &browser,
+        &item.icon,
+        Some(item),
+        item.use_x11,
+        item.mute_audio,
+        item.privacy_blur,
+        enabled,
         item.locked,
         None,
         item.idle_timeout_minutes,
@@ -554,7 +592,7 @@ mod tests {
         fs::write(
             &unlocked_path,
             "[Desktop Entry]\nType=Application\nName=Notes\n\
-             Exec=/home/user/.local/bin/webapp-launch webapp-notes -- flatpak run com.google.Chrome --user-data-dir=/tmp/notes --app=https://notes.example --ozone-platform=x11 --class=webapp-notes\n\
+             Exec=/home/user/.local/bin/webapp-launch webapp-notes --tray -- flatpak run com.google.Chrome --user-data-dir=/tmp/notes --app=https://notes.example --ozone-platform=x11 --class=webapp-notes\n\
              Icon=/tmp/notes.png\n",
         )
         .unwrap();
@@ -563,7 +601,7 @@ mod tests {
         fs::write(
             &locked_path,
             "[Desktop Entry]\nType=Application\nName=Mail\n\
-             Exec=/home/user/.local/bin/webapp-launch webapp-mail --privacy-blur -- chromium --user-data-dir=/tmp/mail --app=https://mail.example --mute-audio --class=webapp-mail\n\
+             Exec=/home/user/.local/bin/webapp-launch webapp-mail --privacy-blur --tray -- chromium --user-data-dir=/tmp/mail --app=https://mail.example --mute-audio --class=webapp-mail\n\
              Icon=/tmp/mail.png\n",
         )
         .unwrap();
@@ -585,6 +623,7 @@ mod tests {
         assert_eq!(u.browser_kind, BrowserKind::Flatpak);
         assert_eq!(u.browser_target, "com.google.Chrome");
         assert!(u.use_x11);
+        assert!(u.use_tray);
         assert!(!u.mute_audio);
         assert!(!u.privacy_blur);
         assert!(!u.locked);
@@ -594,6 +633,7 @@ mod tests {
         assert_eq!(l.browser_kind, BrowserKind::Native);
         assert_eq!(l.browser_target, "chromium");
         assert!(!l.use_x11);
+        assert!(l.use_tray);
         assert!(l.mute_audio);
         assert!(l.privacy_blur);
         assert!(l.locked);
@@ -601,6 +641,7 @@ mod tests {
 
         let b = parse_webapp_desktop(&blur_only_path, &locks, 5).unwrap();
         assert!(b.privacy_blur);
+        assert!(!b.use_tray);
         assert!(!b.locked);
 
         let _ = fs::remove_dir_all(&dir);

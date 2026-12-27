@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -24,6 +25,12 @@ fn unlock_via_lock_screen(slug: &str, idle: bool) -> bool {
         cmd.arg("--idle");
     }
     cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn exec_browser(cmd: &[String]) -> ! {
+    let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
+    eprintln!("Failed to launch {}: {err}", cmd[0]);
+    std::process::exit(1);
 }
 
 fn spawn_browser_with_optional_blur(
@@ -78,24 +85,30 @@ fn main() -> ExitCode {
     }
 
     let Some(sep) = args.iter().position(|a| a == "--") else {
-        eprintln!("Usage: webapp-launch <slug> [--privacy-blur] -- <command> [args...]");
+        eprintln!("Usage: webapp-launch <slug> [--privacy-blur] [--tray] -- <command> [args...]");
         return ExitCode::from(2);
     };
     if sep < 2 || sep + 1 >= args.len() {
-        eprintln!("Usage: webapp-launch <slug> [--privacy-blur] -- <command> [args...]");
+        eprintln!("Usage: webapp-launch <slug> [--privacy-blur] [--tray] -- <command> [args...]");
         return ExitCode::from(2);
     }
 
     let slug = &args[1];
-    let privacy_blur = args[2..sep].iter().any(|a| a == "--privacy-blur");
+    let wrapper_args = &args[2..sep];
+    let privacy_blur = wrapper_args.iter().any(|a| a == "--privacy-blur");
+    let use_tray = wrapper_args.iter().any(|a| a == "--tray");
     let cmd = &args[sep + 1..];
 
-    // If an instance of this WebApp is already running or minimized in tray, wake it up.
-    if try_activate_existing(slug) {
+    if use_tray && try_activate_existing(slug) {
         return ExitCode::SUCCESS;
     }
 
-    if load_locks().contains_key(slug) && !unlock_via_lock_screen(slug, false) {
+    let is_locked = load_locks().contains_key(slug);
+    if !is_locked && !privacy_blur && !use_tray {
+        exec_browser(cmd);
+    }
+
+    if is_locked && !unlock_via_lock_screen(slug, false) {
         return ExitCode::from(1);
     }
 
@@ -104,8 +117,16 @@ fn main() -> ExitCode {
 
     let (tx, rx) = mpsc::channel::<TrayEvent>();
     let stop_sock = Arc::new(AtomicBool::new(false));
-    let sock_guard = start_control_socket(slug, tx.clone(), Arc::clone(&stop_sock));
-    let tray_handle = spawn_tray(slug, &app_name, &icon_path, tx);
+    let sock_guard = if use_tray {
+        start_control_socket(slug, tx.clone(), Arc::clone(&stop_sock))
+    } else {
+        None
+    };
+    let tray_handle = if use_tray {
+        spawn_tray(slug, &app_name, &icon_path, tx)
+    } else {
+        None
+    };
 
     let mut exit_code = ExitCode::SUCCESS;
     let mut needs_unlock = false;
@@ -154,11 +175,17 @@ fn main() -> ExitCode {
                         if unlock_via_lock_screen(slug, true) {
                             continue 'outer;
                         }
+                        if !use_tray {
+                            break 'outer;
+                        }
                         needs_unlock = true;
                         in_tray_since = Instant::now();
                     }
                     WatchResult::Exited => {
                         stop_injector(injector);
+                        if !use_tray {
+                            break 'outer;
+                        }
                         in_tray_since = Instant::now();
                     }
                 }
@@ -177,10 +204,16 @@ fn main() -> ExitCode {
                     std::thread::sleep(Duration::from_millis(300));
                 }
                 stop_injector(injector);
+                if !use_tray {
+                    break 'outer;
+                }
                 in_tray_since = Instant::now();
             }
         } else {
             stop_injector(injector);
+            if !use_tray {
+                break 'outer;
+            }
             in_tray_since = Instant::now();
         }
 

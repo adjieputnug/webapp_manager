@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#172038"/>
+      <stop offset="55%" stop-color="#11182b"/>
+      <stop offset="100%" stop-color="#0b101d"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#223052"/>
+      <stop offset="100%" stop-color="#18223d"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34e89e"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="accent2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer rounded squircle -->
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#bg)" stroke="#2c3e66" stroke-width="4"/>
+
+  <!-- Subtle top glow -->
+  <ellipse cx="128" cy="48" rx="82" ry="26" fill="#38bdf8" opacity="0.10"/>
+
+  <!-- Modern app window container -->
+  <rect x="44" y="54" width="168" height="148" rx="24" fill="url(#card)" stroke="#3b4f7d" stroke-width="3"/>
+
+  <!-- Window top bar -->
+  <path d="M44 78 C44 64.7 54.7 54 68 54 L188 54 C201.3 54 212 64.7 212 78 L212 88 L44 88 Z" fill="#27385f"/>
+  <line x1="44" y1="88" x2="212" y2="88" stroke="#3b4f7d" stroke-width="2"/>
+
+  <!-- Window control dots -->
+  <circle cx="68" cy="71" r="5.5" fill="#fb7185"/>
+  <circle cx="87" cy="71" r="5.5" fill="#fbbf24"/>
+  <circle cx="106" cy="71" r="5.5" fill="#34d399"/>
+
+  <!-- Mini WebApp tiles inside window -->
+  <rect x="64" y="106" width="54" height="54" rx="14" fill="url(#accent)"/>
+  <path d="M77 123 L84 143 L91 128 L98 143 L105 123" fill="none" stroke="#0b1324" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <rect x="132" y="106" width="60" height="24" rx="8" fill="url(#accent2)" opacity="0.92"/>
+  <rect x="132" y="138" width="60" height="22" rx="8" fill="#2d406b"/>
+  <circle cx="144" cy="149" r="4" fill="#34e89e"/>
+  <rect x="153" y="146" width="29" height="6" rx="3" fill="#8ca2d4"/>
+
+  <!-- Bottom lock/shield badge -->
+  <rect x="64" y="172" width="128" height="12" rx="6" fill="#243356"/>
+  <rect x="64" y="172" width="72" height="12" rx="6" fill="url(#accent)"/>
+</svg>

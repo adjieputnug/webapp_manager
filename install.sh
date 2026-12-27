@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 APPS_DIR="${HOME}/.local/share/applications"
+ICONS_DIR="${HOME}/.local/share/icons"
 SKIP_DEPS=0
 
 usage() {
@@ -62,14 +63,17 @@ do_install() {
   echo "Building WebApp Manager (release)..."
   cargo build --release --manifest-path "${SCRIPT_DIR}/Cargo.toml"
 
-  mkdir -p "$BIN_DIR" "$APPS_DIR"
+  mkdir -p "$BIN_DIR" "$APPS_DIR" "$ICONS_DIR"
   install -m 755 "${SCRIPT_DIR}/target/release/webapp-manager" "${BIN_DIR}/webapp-manager"
   install -m 755 "${SCRIPT_DIR}/target/release/webapp-launch" "${BIN_DIR}/webapp-launch"
+  install -m 644 "${SCRIPT_DIR}/desktop/webapp-manager.png" "${ICONS_DIR}/webapp-manager.png"
 
-  sed "s|^Exec=webapp-manager$|Exec=${BIN_DIR}/webapp-manager|" \
+  sed -e "s|^Exec=webapp-manager$|Exec=${BIN_DIR}/webapp-manager|" \
+      -e "s|^Icon=webapp-manager$|Icon=${ICONS_DIR}/webapp-manager.png|" \
     "${SCRIPT_DIR}/desktop/webapp-manager.desktop" > "${APPS_DIR}/webapp-manager.desktop"
   chmod 644 "${APPS_DIR}/webapp-manager.desktop"
 
+  rm -f "${HOME}/.cache/icon-cache.kcache" 2>/dev/null || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" 2>/dev/null || true
   command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental 2>/dev/null || true
 
@@ -77,7 +81,7 @@ do_install() {
 }
 
 do_uninstall() {
-  rm -f "${BIN_DIR}/webapp-manager" "${BIN_DIR}/webapp-launch" "${APPS_DIR}/webapp-manager.desktop"
+  rm -f "${BIN_DIR}/webapp-manager" "${BIN_DIR}/webapp-launch" "${APPS_DIR}/webapp-manager.desktop" "${ICONS_DIR}/webapp-manager.png"
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" 2>/dev/null || true
   command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental 2>/dev/null || true
   echo "Uninstalled WebApp Manager."

@@ -10,11 +10,11 @@ A lightweight **Rust** (`eframe`/`egui`) desktop application for creating and ma
 - **Optional X11/XWayland mode:** Toggle `--ozone-platform=x11` per Web App (enabled by default when `$DISPLAY` is present) so `StartupWMClass=webapp-<slug>` taskbar/dock icons stay consistent.
 - **Per-WebApp Mute Audio:** Optionally pass `--mute-audio` per Web App to silence notification sounds and media audio.
 - **WhatsApp Auto-Blur (Privacy Blur):** Toggleable directly from the main WebApp Manager list (**Blur** `On`/`Off`) or Edit dialog for WhatsApp Web — blurs chat lists, archived/locked chats, messages, headers, and compose input automatically on launch (hover to reveal, `Alt+B` to toggle temporarily, and automatically re-blurs when the window loses focus).
-- **Close to System Tray & Single-Instance Restore:** Every WebApp stays accessible in the System Tray (StatusNotifierItem) when its window is closed (`X`). Re-open it by clicking the tray icon, launching from the Start Menu, or clicking its Task Manager shortcut; right-click the tray icon and choose **Quit** to exit completely.
+- **Close to System Tray & Single-Instance Restore (optional per WebApp):** Toggleable via the **Tray** (`On`/`Off`) column in the main list or in Add/Edit. When enabled, closing the WebApp (`X`) keeps it accessible in the System Tray (StatusNotifierItem); re-open it by clicking the tray icon, launching from the Start Menu, or clicking its Task Manager shortcut, or right-click → **Quit** to exit completely.
 - **Broad browser detection:** Supports Google Chrome, Chromium, Brave, Microsoft Edge, and Vivaldi (Flatpak or native system packages).
 - **Auto Icon Fetch:** Automatically downloads the site's favicon (with a clean fallback badge using system fonts via `fc-match` or common distro paths when offline) or lets you pick a custom icon.
 - **Per-WebApp Password Lock & Idle Auto-Lock:** Optionally protect any WebApp with a built-in full-window dark lock screen (matching the WebApp's own name and icon, inspired by Whatsie) on both initial launch and idle lockout — no system popup dialogs required (configurable globally via **Idle Lockout...** or per WebApp). Passwords are stored securely as salted PBKDF2-SHA256 hashes in `~/.config/webapp-manager/locks.json` (`0600`), and default idle settings in `~/.config/webapp-manager/config.json`.
-- **Simple GUI:** Add, edit, launch, or delete Web Apps directly from one window.
+- **Simple GUI with About dialog:** Add, edit, launch, or delete Web Apps, toggle Tray/Blur inline, configure Idle Lockout defaults, and inspect author/license/GitHub/references in **About**.
 
 ## Password Lock & Idle Auto-Lock
 
