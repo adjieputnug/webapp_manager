@@ -184,8 +184,9 @@ pub fn spawn_tray(
 
 pub fn focus_existing_window(wm_class: &str) {
     if which("xdotool").is_some() {
+        let exact_pattern = format!("^{wm_class}$");
         let _ = std::process::Command::new("xdotool")
-            .args(["search", "--class", wm_class, "windowactivate"])
+            .args(["search", "--class", &exact_pattern, "windowactivate"])
             .status();
     }
 }
