@@ -186,6 +186,7 @@ fn main() -> ExitCode {
                         if !use_tray {
                             break 'outer;
                         }
+                        needs_unlock = true;
                         in_tray_since = Instant::now();
                     }
                 }
@@ -207,6 +208,7 @@ fn main() -> ExitCode {
                 if !use_tray {
                     break 'outer;
                 }
+                needs_unlock = true;
                 in_tray_since = Instant::now();
             }
         } else {
@@ -214,6 +216,7 @@ fn main() -> ExitCode {
             if !use_tray {
                 break 'outer;
             }
+            needs_unlock = true;
             in_tray_since = Instant::now();
         }
 
