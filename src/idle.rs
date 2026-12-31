@@ -29,11 +29,32 @@ pub fn extract_user_data_dir(cmd: &[String]) -> Option<String> {
     None
 }
 
+pub fn cmdline_matches_user_data_dir(cmdline: &[u8], user_data_dir: &str) -> bool {
+    let args: Vec<&[u8]> = cmdline
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(first) = args.first() else {
+        return false;
+    };
+    let bin_name = first.rsplit(|&b| b == b'/').next().unwrap_or(first);
+    if bin_name == b"webapp-launch" {
+        return false;
+    }
+
+    let eq_arg = format!("--user-data-dir={user_data_dir}").into_bytes();
+    let dir_bytes = user_data_dir.as_bytes();
+    if args.iter().any(|&a| a == eq_arg.as_slice()) {
+        return true;
+    }
+    args.windows(2)
+        .any(|w| w[0] == b"--user-data-dir" && w[1] == dir_bytes)
+}
+
 pub fn find_webapp_pids(user_data_dir: Option<&str>) -> Vec<i32> {
     let Some(dir) = user_data_dir else {
         return Vec::new();
     };
-    let needle = format!("--user-data-dir={dir}").into_bytes();
     let my_uid = unsafe { libc::getuid() };
     let my_pid = std::process::id() as i32;
     let mut pids = Vec::new();
@@ -61,7 +82,7 @@ pub fn find_webapp_pids(user_data_dir: Option<&str>) -> Vec<i32> {
             continue;
         }
         if let Ok(cmdline) = fs::read(proc_dir.join("cmdline")) {
-            if cmdline.windows(needle.len()).any(|w| w == needle.as_slice()) {
+            if cmdline_matches_user_data_dir(&cmdline, dir) {
                 pids.push(pid);
             }
         }
@@ -369,4 +390,42 @@ pub fn wait_for_idle_or_exit(
     }
 
     WatchResult::Exited
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmdline_exact_profile_matching_avoids_prefix_collision() {
+        let personal = b"/app/extra/chrome\0--user-data-dir=/home/u/.var/webapps/whatsapp\0--app=https://web.whatsapp.com/\0";
+        let work = b"/app/extra/chrome\0--user-data-dir=/home/u/.var/webapps/whatsapp-work\0--app=https://web.whatsapp.com/\0";
+        let wrapper = b"/home/u/.local/bin/webapp-launch\0webapp-whatsapp\0--\0flatpak\0run\0com.google.Chrome\0--user-data-dir=/home/u/.var/webapps/whatsapp\0";
+        let separate_flag = b"/app/extra/chrome\0--user-data-dir\0/home/u/.var/webapps/whatsapp\0";
+
+        assert!(cmdline_matches_user_data_dir(
+            personal,
+            "/home/u/.var/webapps/whatsapp"
+        ));
+        assert!(!cmdline_matches_user_data_dir(
+            personal,
+            "/home/u/.var/webapps/whatsapp-work"
+        ));
+        assert!(!cmdline_matches_user_data_dir(
+            work,
+            "/home/u/.var/webapps/whatsapp"
+        ));
+        assert!(cmdline_matches_user_data_dir(
+            work,
+            "/home/u/.var/webapps/whatsapp-work"
+        ));
+        assert!(!cmdline_matches_user_data_dir(
+            wrapper,
+            "/home/u/.var/webapps/whatsapp"
+        ));
+        assert!(cmdline_matches_user_data_dir(
+            separate_flag,
+            "/home/u/.var/webapps/whatsapp"
+        ));
+    }
 }
