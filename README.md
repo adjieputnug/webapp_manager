@@ -20,7 +20,7 @@ A lightweight **Rust** (`eframe`/`egui`) desktop application for creating and ma
 
 1. Open **WebApp Manager**, click **Add WebApp** (or select an existing WebApp and click **Edit**).
 2. Check **Require Password Lock on launch**, enter/confirm your password, and set **Idle Auto-Lock** in minutes (`0` disables idle auto-lock; default is `5` minutes).
-3. Save — launching that WebApp from the Start Menu, Task Manager, or WebApp Manager will show the full-window lock screen before opening the browser, and will close the browser and show the lock screen again if the desktop session becomes idle for the configured duration.
+3. Save — launching that WebApp from the Start Menu, Task Manager, or WebApp Manager will show the full-window lock screen before opening the browser, and will close the browser and show the lock screen again if the desktop session becomes idle for the configured duration. Active voice/video calls (microphone, camera, or power-management inhibit) automatically defer idle auto-lock until the call ends.
 4. To change the default idle timeout (or apply a timeout to all locked WebApps at once), click **Idle Lockout...** in the main window.
 5. To change or remove the lock on a WebApp, select it and click **Edit**, enter your **Current Password**, and either set a new password (leave the new password fields blank to keep the existing password) or uncheck **Require Password Lock on launch** to remove it.
 

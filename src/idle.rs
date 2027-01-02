@@ -157,6 +157,156 @@ fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
     rc > 0 && (pfd.revents & libc::POLLIN != 0)
 }
 
+pub fn pw_dump_has_active_call(json_str: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return false;
+    };
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    for obj in arr {
+        let Some(info) = obj.get("info") else {
+            continue;
+        };
+        if info.get("state").and_then(|v| v.as_str()) != Some("running") {
+            continue;
+        }
+        let Some(props) = info.get("props") else {
+            continue;
+        };
+        let media_class = props
+            .get("media.class")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !matches!(
+            media_class,
+            "Stream/Input/Audio" | "Stream/Input/Video" | "Video/Source"
+        ) {
+            continue;
+        }
+        let media_name = props
+            .get("media.name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let app_name = props
+            .get("application.name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let lower_media = media_name.to_ascii_lowercase();
+        let lower_app = app_name.to_ascii_lowercase();
+        if lower_media.contains("peak detect")
+            || lower_app == "pulseaudio volume control"
+            || lower_app == "pavucontrol"
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+pub fn pactl_source_outputs_active(output: &str) -> bool {
+    let mut in_block = false;
+    let mut corked_no = false;
+    let mut ignored = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("Source Output #") {
+            if in_block && corked_no && !ignored {
+                return true;
+            }
+            in_block = true;
+            corked_no = false;
+            ignored = false;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if line.eq_ignore_ascii_case("Corked: no") {
+            corked_no = true;
+        } else {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("peak detect")
+                || lower.contains("pulseaudio volume control")
+                || lower.contains("pavucontrol")
+            {
+                ignored = true;
+            }
+        }
+    }
+
+    in_block && corked_no && !ignored
+}
+
+fn webapp_has_camera_fd(user_data_dir: Option<&str>) -> bool {
+    for pid in find_webapp_pids(user_data_dir) {
+        let fd_dir = format!("/proc/{pid}/fd");
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(target) = fs::read_link(entry.path()) {
+                if target.to_string_lossy().starts_with("/dev/video") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_power_inhibit() -> bool {
+    if which("gdbus").is_none() {
+        return false;
+    }
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.PowerManagement.Inhibit",
+            "--object-path",
+            "/org/freedesktop/PowerManagement/Inhibit",
+            "--method",
+            "org.freedesktop.PowerManagement.Inhibit.HasInhibit",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("true"))
+        .unwrap_or(false)
+}
+
+pub fn is_call_or_media_active(user_data_dir: Option<&str>) -> bool {
+    if webapp_has_camera_fd(user_data_dir) {
+        return true;
+    }
+    if which("pw-dump").is_some() {
+        if let Ok(out) = Command::new("pw-dump").output() {
+            if out.status.success()
+                && pw_dump_has_active_call(&String::from_utf8_lossy(&out.stdout))
+            {
+                return true;
+            }
+        }
+    }
+    if which("pactl").is_some() {
+        if let Ok(out) = Command::new("pactl")
+            .args(["list", "source-outputs"])
+            .output()
+        {
+            if out.status.success()
+                && pactl_source_outputs_active(&String::from_utf8_lossy(&out.stdout))
+            {
+                return true;
+            }
+        }
+    }
+    has_power_inhibit()
+}
+
 pub fn wait_for_idle_wayland(
     child: &mut Child,
     user_data_dir: Option<&str>,
@@ -251,12 +401,27 @@ pub fn wait_for_idle_wayland(
 
     stream.set_nonblocking(true).ok()?;
     let fd = stream.as_raw_fd();
+    let timeout_dur = Duration::from_millis(u64::from(timeout_ms));
+    let mut idle_fired = false;
+    let mut deferred_idle_since: Option<Instant> = None;
+    let mut last_media_check = Instant::now();
 
     while is_webapp_running(child, user_data_dir) {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 TrayEvent::Quit => return Some(WatchResult::Quit),
                 TrayEvent::Activate => on_activate(),
+            }
+        }
+        if idle_fired && last_media_check.elapsed() >= Duration::from_secs(2) {
+            last_media_check = Instant::now();
+            if is_call_or_media_active(user_data_dir) {
+                deferred_idle_since = None;
+            } else {
+                let since = deferred_idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= timeout_dur {
+                    return Some(WatchResult::Idle);
+                }
             }
         }
         if !poll_readable(fd, 500) {
@@ -276,7 +441,15 @@ pub fn wait_for_idle_wayland(
                         break;
                     }
                     if oid == 6 && op == 0 {
-                        return Some(WatchResult::Idle);
+                        if !is_call_or_media_active(user_data_dir) {
+                            return Some(WatchResult::Idle);
+                        }
+                        idle_fired = true;
+                        deferred_idle_since = None;
+                        last_media_check = Instant::now();
+                    } else if oid == 6 && op == 1 {
+                        idle_fired = false;
+                        deferred_idle_since = None;
                     }
                     pos += size;
                 }
@@ -370,7 +543,9 @@ pub fn wait_for_idle_or_exit(
         return res;
     }
 
+    let timeout_dur = Duration::from_millis(u64::from(timeout_ms));
     let mut last_idle_check = Instant::now();
+    let mut last_call_active: Option<Instant> = None;
     while is_webapp_running(child, user_data_dir) {
         while let Ok(ev) = rx.try_recv() {
             match ev {
@@ -380,8 +555,13 @@ pub fn wait_for_idle_or_exit(
         }
         if last_idle_check.elapsed() >= Duration::from_secs(2) {
             last_idle_check = Instant::now();
-            if let Some(idle_ms) = get_session_idle_ms() {
-                if idle_ms >= u64::from(timeout_ms) {
+            if is_call_or_media_active(user_data_dir) {
+                last_call_active = Some(Instant::now());
+            } else if let Some(idle_ms) = get_session_idle_ms() {
+                let call_cooldown_done = last_call_active
+                    .map(|t| t.elapsed() >= timeout_dur)
+                    .unwrap_or(true);
+                if idle_ms >= u64::from(timeout_ms) && call_cooldown_done {
                     return WatchResult::Idle;
                 }
             }
@@ -427,5 +607,50 @@ mod tests {
             separate_flag,
             "/home/u/.var/webapps/whatsapp"
         ));
+    }
+
+    #[test]
+    fn pw_dump_detects_active_call_and_ignores_peak_meter() {
+        let suspended = r#"[
+            {"info": {"state": "suspended", "props": {"media.class": "Video/Source"}}}
+        ]"#;
+        assert!(!pw_dump_has_active_call(suspended));
+
+        let peak_meter = r#"[
+            {"info": {"state": "running", "props": {
+                "media.class": "Stream/Input/Audio",
+                "application.name": "PulseAudio Volume Control",
+                "media.name": "Peak detect"
+            }}}
+        ]"#;
+        assert!(!pw_dump_has_active_call(peak_meter));
+
+        let active_mic = r#"[
+            {"info": {"state": "running", "props": {
+                "media.class": "Stream/Input/Audio",
+                "application.name": "Google Chrome",
+                "media.name": "RecordStream"
+            }}}
+        ]"#;
+        assert!(pw_dump_has_active_call(active_mic));
+
+        let active_cam = r#"[
+            {"info": {"state": "running", "props": {
+                "media.class": "Video/Source"
+            }}}
+        ]"#;
+        assert!(pw_dump_has_active_call(active_cam));
+    }
+
+    #[test]
+    fn pactl_detects_uncorked_call_and_ignores_meter() {
+        let corked = "Source Output #10\n\tCorked: yes\n\tProperties:\n\t\tapplication.name = \"Google Chrome\"\n";
+        assert!(!pactl_source_outputs_active(corked));
+
+        let meter = "Source Output #11\n\tCorked: no\n\tProperties:\n\t\tmedia.name = \"Peak detect\"\n";
+        assert!(!pactl_source_outputs_active(meter));
+
+        let active = "Source Output #12\n\tCorked: no\n\tProperties:\n\t\tapplication.name = \"Google Chrome\"\n";
+        assert!(pactl_source_outputs_active(active));
     }
 }
