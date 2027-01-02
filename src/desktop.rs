@@ -37,10 +37,14 @@ pub struct WebApp {
     pub mute_audio: bool,
     pub privacy_blur: bool,
     pub use_tray: bool,
+    pub mobile_mode: bool,
     pub exec: String,
     pub locked: bool,
     pub idle_timeout_minutes: u32,
 }
+
+pub const MOBILE_WINDOW_SIZE: &str = "430,800";
+pub const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 const FLATPAK_BROWSERS: &[(&str, &str)] = &[
     ("Google Chrome (Flatpak)", "com.google.Chrome"),
@@ -299,6 +303,9 @@ pub fn parse_webapp_desktop(
         .unwrap_or(default_idle);
     let use_x11 = tokens.iter().any(|t| t == "--ozone-platform=x11");
     let mute_audio = tokens.iter().any(|t| t == "--mute-audio");
+    let mobile_mode = tokens
+        .iter()
+        .any(|t| t.starts_with("--window-size=") || (t.starts_with("--user-agent=") && t.contains("Mobile")));
 
     Some(WebApp {
         path: path.to_path_buf(),
@@ -314,6 +321,7 @@ pub fn parse_webapp_desktop(
         mute_audio,
         privacy_blur,
         use_tray,
+        mobile_mode,
         exec: exec_str,
         locked,
         idle_timeout_minutes,
@@ -367,6 +375,7 @@ pub fn save_webapp(
     mute_audio: bool,
     privacy_blur: bool,
     use_tray: bool,
+    mobile_mode: bool,
     want_lock: bool,
     new_password: Option<&str>,
     idle_timeout_minutes: u32,
@@ -404,19 +413,32 @@ pub fn save_webapp(
     let wm_class = format!("webapp-{slug}");
     let ozone_flag = if use_x11 { " --ozone-platform=x11" } else { "" };
     let mute_flag = if mute_audio { " --mute-audio" } else { "" };
+    let mobile_flags = if mobile_mode {
+        format!(
+            " --window-size={} --user-agent={}",
+            MOBILE_WINDOW_SIZE,
+            quote_arg(MOBILE_USER_AGENT)
+        )
+    } else {
+        String::new()
+    };
     let pdir_quoted = quote_arg(&pdir.to_string_lossy());
     let url_quoted = quote_arg(url);
 
     let browser_cmd = match browser.kind {
         BrowserKind::Flatpak => format!(
-            "flatpak run {} --user-data-dir={} --app={}{}{} --class={}",
-            browser.target, pdir_quoted, url_quoted, ozone_flag, mute_flag, wm_class
+            "flatpak run {} --user-data-dir={} --app={}{}{}{} --class={}",
+            browser.target, pdir_quoted, url_quoted, ozone_flag, mute_flag, mobile_flags, wm_class
         ),
         BrowserKind::Native => format!(
-            "{} --user-data-dir={} --app={}{}{} --class={}",
-            browser.target, pdir_quoted, url_quoted, ozone_flag, mute_flag, wm_class
+            "{} --user-data-dir={} --app={}{}{}{} --class={}",
+            browser.target, pdir_quoted, url_quoted, ozone_flag, mute_flag, mobile_flags, wm_class
         ),
     };
+
+    if existing.map(|e| e.mobile_mode) != Some(mobile_mode) {
+        reset_saved_window_placement(&pdir);
+    }
 
     let mut locks = load_locks();
     if want_lock {
@@ -487,6 +509,80 @@ pub fn delete_webapp(item: &WebApp, remove_data: bool) {
     refresh_desktop_caches();
 }
 
+pub fn is_likely_mobile_url(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&trimmed);
+    let (host_port, rest_path) = match without_scheme.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (without_scheme, String::new()),
+    };
+    let host = host_port
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if ["m.", "mobile.", "wap.", "touch."]
+        .iter()
+        .any(|prefix| host.starts_with(prefix))
+    {
+        return true;
+    }
+    let path = rest_path.split(['?', '#']).next().unwrap_or("");
+    path == "/m" || path == "/mobile" || path.starts_with("/m/") || path.starts_with("/mobile/")
+}
+
+pub fn detect_mobile_web(url: &str) -> bool {
+    if is_likely_mobile_url(url) {
+        return true;
+    }
+    use std::io::Read;
+    let Ok(resp) = ureq::get(url)
+        .timeout(std::time::Duration::from_secs(3))
+        .set("User-Agent", MOBILE_USER_AGENT)
+        .call()
+    else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    let _ = resp.into_reader().take(16_384).read_to_end(&mut buf);
+    let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    if let Some(start) = lower.find("<title") {
+        if let Some(gt) = lower[start..].find('>') {
+            let content_start = start + gt + 1;
+            if let Some(end) = lower[content_start..].find("</title>") {
+                let title = &lower[content_start..content_start + end];
+                return title.contains("mobile");
+            }
+        }
+    }
+    false
+}
+
+pub fn reset_saved_window_placement(user_data_dir: &Path) {
+    let prefs_path = user_data_dir.join("Default").join("Preferences");
+    let Ok(raw) = fs::read_to_string(&prefs_path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(browser) = val.get_mut("browser").and_then(|v| v.as_object_mut()) {
+        changed |= browser.remove("app_window_placement").is_some();
+        changed |= browser.remove("window_placement").is_some();
+    }
+    if changed {
+        if let Ok(updated) = serde_json::to_string(&val) {
+            let _ = fs::write(&prefs_path, updated);
+        }
+    }
+}
+
 pub fn is_whatsapp_url(url: &str) -> bool {
     let trimmed = url.trim().to_ascii_lowercase();
     let without_scheme = trimmed
@@ -519,6 +615,7 @@ pub fn set_webapp_privacy_blur(item: &WebApp, enabled: bool) -> std::io::Result<
         item.mute_audio,
         enabled,
         item.use_tray,
+        item.mobile_mode,
         item.locked,
         None,
         item.idle_timeout_minutes,
@@ -540,6 +637,30 @@ pub fn set_webapp_tray(item: &WebApp, enabled: bool) -> std::io::Result<()> {
         item.use_x11,
         item.mute_audio,
         item.privacy_blur,
+        enabled,
+        item.mobile_mode,
+        item.locked,
+        None,
+        item.idle_timeout_minutes,
+    )
+}
+
+pub fn set_webapp_mobile_mode(item: &WebApp, enabled: bool) -> std::io::Result<()> {
+    let browser = BrowserOption {
+        label: item.browser_target.clone(),
+        kind: item.browser_kind.clone(),
+        target: item.browser_target.clone(),
+    };
+    save_webapp(
+        &item.name,
+        &item.url,
+        &browser,
+        &item.icon,
+        Some(item),
+        item.use_x11,
+        item.mute_audio,
+        item.privacy_blur,
+        item.use_tray,
         enabled,
         item.locked,
         None,
@@ -577,6 +698,35 @@ mod tests {
         assert!(is_whatsapp_url("https://web.whatsapp.com/"));
         assert!(is_whatsapp_url("whatsapp.com"));
         assert!(!is_whatsapp_url("https://gemini.google.com"));
+        assert!(is_likely_mobile_url("https://m.example.com/auth/login"));
+        assert!(is_likely_mobile_url("https://mobile.example.com/"));
+        assert!(is_likely_mobile_url("https://example.com/mobile/home"));
+        assert!(is_likely_mobile_url("https://example.com/m"));
+        assert!(!is_likely_mobile_url("https://www.example.com/mail"));
+    }
+
+    #[test]
+    fn reset_window_placement_preserves_other_prefs() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("webapp_mgr_prefs_{uniq}"));
+        let def = dir.join("Default");
+        fs::create_dir_all(&def).unwrap();
+        let prefs = def.join("Preferences");
+        fs::write(
+            &prefs,
+            r#"{"profile":{"name":"Default"},"browser":{"app_window_placement":{"m":{}},"window_placement":{"left":0},"has_seen_welcome_page":true}}"#,
+        )
+        .unwrap();
+        reset_saved_window_placement(&dir);
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert!(v["browser"].get("app_window_placement").is_none());
+        assert!(v["browser"].get("window_placement").is_none());
+        assert_eq!(v["browser"]["has_seen_welcome_page"], true);
+        assert_eq!(v["profile"]["name"], "Default");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -610,7 +760,7 @@ mod tests {
         fs::write(
             &blur_only_path,
             "[Desktop Entry]\nType=Application\nName=Chat\n\
-             Exec=/home/user/.local/bin/webapp-launch webapp-chat --privacy-blur -- chromium --user-data-dir=/tmp/chat --app=https://chat.example --class=webapp-chat\n\
+             Exec=/home/user/.local/bin/webapp-launch webapp-chat --privacy-blur -- chromium --user-data-dir=/tmp/chat --app=https://chat.example --window-size=430,800 --class=webapp-chat\n\
              Icon=/tmp/chat.png\n",
         )
         .unwrap();
@@ -642,6 +792,7 @@ mod tests {
         let b = parse_webapp_desktop(&blur_only_path, &locks, 5).unwrap();
         assert!(b.privacy_blur);
         assert!(!b.use_tray);
+        assert!(b.mobile_mode);
         assert!(!b.locked);
 
         let _ = fs::remove_dir_all(&dir);
