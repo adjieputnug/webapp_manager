@@ -7,8 +7,9 @@ use webapp_manager::config::{
     MAX_IDLE_TIMEOUT_MINUTES,
 };
 use webapp_manager::desktop::{
-    delete_webapp, discover_browsers, is_whatsapp_url, launch_webapp, load_webapps,
-    normalize_url, save_webapp, set_webapp_privacy_blur, set_webapp_tray, BrowserOption, WebApp,
+    delete_webapp, detect_mobile_web, discover_browsers, is_likely_mobile_url, is_whatsapp_url,
+    launch_webapp, load_webapps, normalize_url, save_webapp, set_webapp_mobile_mode,
+    set_webapp_privacy_blur, set_webapp_tray, BrowserOption, WebApp,
 };
 use webapp_manager::prompts::browse_icon_file;
 
@@ -24,6 +25,8 @@ struct FormState {
     mute_audio: bool,
     privacy_blur: bool,
     use_tray: bool,
+    mobile_mode: bool,
+    mobile_user_touched: bool,
     want_lock: bool,
     was_locked: bool,
     current_pwd: String,
@@ -140,6 +143,8 @@ impl WebAppManagerApp {
             mute_audio: false,
             privacy_blur: false,
             use_tray: true,
+            mobile_mode: false,
+            mobile_user_touched: false,
             want_lock: false,
             was_locked: false,
             current_pwd: String::new(),
@@ -169,6 +174,8 @@ impl WebAppManagerApp {
             mute_audio: app.mute_audio,
             privacy_blur: app.privacy_blur,
             use_tray: app.use_tray,
+            mobile_mode: app.mobile_mode,
+            mobile_user_touched: true,
             want_lock: app.locked,
             was_locked: app.locked,
             current_pwd: String::new(),
@@ -209,11 +216,14 @@ impl WebAppManagerApp {
                         ui.end_row();
 
                         ui.label("URL:");
-                        ui.add(
+                        let url_resp = ui.add(
                             egui::TextEdit::singleline(&mut form.url)
                                 .hint_text("https://gemini.google.com")
                                 .desired_width(320.0),
                         );
+                        if url_resp.changed() && form.editing_idx.is_none() && !form.mobile_user_touched {
+                            form.mobile_mode = is_likely_mobile_url(&form.url);
+                        }
                         ui.end_row();
 
                         ui.label("Browser:");
@@ -261,6 +271,15 @@ impl WebAppManagerApp {
                     &mut form.use_tray,
                     "Keep in System Tray when closed (X)",
                 );
+                if ui
+                    .checkbox(
+                        &mut form.mobile_mode,
+                        "Mobile Web Mode (portrait 430×800 window & mobile User-Agent)",
+                    )
+                    .changed()
+                {
+                    form.mobile_user_touched = true;
+                }
                 if is_whatsapp_url(&form.url) {
                     ui.checkbox(
                         &mut form.privacy_blur,
@@ -377,6 +396,14 @@ impl WebAppManagerApp {
                                     Some(form.pwd.as_str())
                                 };
                                 let enable_blur = is_whatsapp_url(&url) && form.privacy_blur;
+                                let mobile_mode = if form.editing_idx.is_none()
+                                    && !form.mobile_user_touched
+                                    && !form.mobile_mode
+                                {
+                                    detect_mobile_web(&url)
+                                } else {
+                                    form.mobile_mode
+                                };
                                 match save_webapp(
                                     &name,
                                     &url,
@@ -387,6 +414,7 @@ impl WebAppManagerApp {
                                     form.mute_audio,
                                     enable_blur,
                                     form.use_tray,
+                                    mobile_mode,
                                     form.want_lock,
                                     new_pwd,
                                     form.idle_minutes,
@@ -606,6 +634,7 @@ impl eframe::App for WebAppManagerApp {
                 let mut double_clicked_idx: Option<usize> = None;
                 let mut blur_toggle: Option<(usize, bool)> = None;
                 let mut tray_toggle: Option<(usize, bool)> = None;
+                let mut mobile_toggle: Option<(usize, bool)> = None;
 
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -614,7 +643,7 @@ impl eframe::App for WebAppManagerApp {
                         .show(ui, |ui| {
                             egui::Grid::new("webapps_table")
                                 .striped(true)
-                                .num_columns(8)
+                                .num_columns(9)
                                 .spacing([14.0, 6.0])
                                 .min_col_width(28.0)
                                 .show(ui, |ui| {
@@ -624,11 +653,12 @@ impl eframe::App for WebAppManagerApp {
                                     ui.strong("Browser");
                                     ui.strong("Audio");
                                     ui.strong("Tray");
+                                    ui.strong("Mobile");
                                     ui.strong("Blur");
                                     ui.strong("Lock");
                                     ui.end_row();
 
-                                    let snapshot: Vec<(usize, String, String, String, String, bool, bool, bool, bool, u32)> = self
+                                    let snapshot: Vec<(usize, String, String, String, String, bool, bool, bool, bool, bool, u32)> = self
                                         .webapps
                                         .iter()
                                         .enumerate()
@@ -641,6 +671,7 @@ impl eframe::App for WebAppManagerApp {
                                                 a.browser_target.clone(),
                                                 a.mute_audio,
                                                 a.use_tray,
+                                                a.mobile_mode,
                                                 a.privacy_blur,
                                                 a.locked,
                                                 a.idle_timeout_minutes,
@@ -648,7 +679,7 @@ impl eframe::App for WebAppManagerApp {
                                         })
                                         .collect();
 
-                                    for (idx, icon_path, name, url, browser, muted, tray_on, blur_on, locked, mins) in snapshot {
+                                    for (idx, icon_path, name, url, browser, muted, tray_on, mobile_on, blur_on, locked, mins) in snapshot {
                                         if let Some(tex) = self.icon_texture(ctx, &icon_path) {
                                             ui.image((tex.id(), egui::vec2(24.0, 24.0)));
                                         } else {
@@ -676,6 +707,12 @@ impl eframe::App for WebAppManagerApp {
                                             tray_toggle = Some((idx, tray_checked));
                                         }
 
+                                        let mut mobile_checked = mobile_on;
+                                        let mobile_lbl = if mobile_checked { "On" } else { "Off" };
+                                        if ui.checkbox(&mut mobile_checked, mobile_lbl).changed() {
+                                            mobile_toggle = Some((idx, mobile_checked));
+                                        }
+
                                         if is_whatsapp_url(&url) {
                                             let mut checked = blur_on;
                                             let lbl = if checked { "On" } else { "Off" };
@@ -701,6 +738,17 @@ impl eframe::App for WebAppManagerApp {
                                 });
                         });
                 });
+
+                if let Some((idx, new_mobile)) = mobile_toggle {
+                    if let Some(app) = self.webapps.get(idx).cloned() {
+                        match set_webapp_mobile_mode(&app, new_mobile) {
+                            Ok(()) => self.reload(),
+                            Err(e) => {
+                                self.status_error = Some(format!("Failed to update mobile mode: {e}"));
+                            }
+                        }
+                    }
+                }
 
                 if let Some((idx, new_tray)) = tray_toggle {
                     if let Some(app) = self.webapps.get(idx).cloned() {
@@ -808,7 +856,7 @@ fn load_embedded_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("webapp-manager")
-        .with_inner_size([880.0, 460.0]);
+        .with_inner_size([940.0, 460.0]);
     if let Some(icon) = load_embedded_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
